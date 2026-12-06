@@ -2945,7 +2945,18 @@ h3.usage-name { font-size: 12px; font-weight: 700; color: var(--text-2); margin:
   .statusbar { min-height: 32px; }
   .info-close, .info-member, .view-toggle button { min-height: 44px; }
   .usage-seg button { min-height: 44px; }
-  .crumb { min-width: 44px; }
+  /* 44px crumbs would stack one per line in the old shrink-to-fit basis; size to content so they stay on one row. */
+  .crumbs { flex: 1 1 auto; }
+  .crumb { min-width: 44px; min-height: 44px; }
+  .top-brand, .top-tab-select, .top-tab-close, .top-tab-new { min-height: 44px; }
+  .fp-row { min-height: 44px; }
+  /* Fold chip sits on the zoomable canvas, so its hit area is sized in map pixels: 44 screen px at
+     the 0.7 fit floor on phones. It grows into the empty gap below the card (Y_GAP) and nowhere else. */
+  .fold-chip::before {
+    content: '';
+    position: absolute;
+    inset: -6px 0 -35px;
+  }
   .fp-hidden input { width: 18px; height: 18px; }
   details.collapsible > summary { min-height: 44px; }
 }
@@ -2987,6 +2998,9 @@ h3.usage-name { font-size: 12px; font-weight: 700; color: var(--text-2); margin:
 .star-btn:hover { color: var(--text); }
 .star-btn[aria-pressed='true'] { color: var(--amber); }
 .star-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+@media (pointer: coarse), (max-width: 768px) {
+  .star-btn { min-width: 44px; width: 44px; min-height: 44px; height: 44px; }
+}
 .fp-item {
   display: flex;
   align-items: center;
@@ -3727,7 +3741,7 @@ button.rc-main:hover, button.rc-main[aria-current] { background: var(--surface-2
   .rc-dot { margin-top: 0; }
   .rc-meta { display: none; }
 }
-@media (pointer: coarse) {
+@media (pointer: coarse), (max-width: 768px) {
   .rc-main { min-height: 44px; }
 }
 
