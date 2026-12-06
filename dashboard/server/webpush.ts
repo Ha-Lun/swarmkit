@@ -77,6 +77,30 @@ function isValidSubject(subject: string): boolean {
   }
 }
 
+/** Fallback VAPID subject when PUSH_SUBJECT is missing or invalid. */
+export const DEFAULT_VAPID_SUBJECT = 'mailto:swarmkit@example.com';
+
+let warnedBadSubject = false;
+
+/**
+ * The VAPID subject to send with: the raw value when it is a mailto: or https: URI,
+ * otherwise one console.warn (per process) and the default mailto: subject.
+ */
+export function resolveVapidSubject(raw: unknown): string {
+  const subject = typeof raw === 'string' ? raw.trim() : '';
+  if (subject && isValidSubject(subject)) return subject;
+  if (!warnedBadSubject) {
+    warnedBadSubject = true;
+    console.warn(`invalid PUSH_SUBJECT ${JSON.stringify(String(raw ?? ''))}; falling back to ${DEFAULT_VAPID_SUBJECT}`);
+  }
+  return DEFAULT_VAPID_SUBJECT;
+}
+
+/** Test hook: let the next invalid subject warn again. */
+export function resetVapidSubjectWarningForTests(): void {
+  warnedBadSubject = false;
+}
+
 export function generateVapidKeys(): VapidKeys {
   const ecdh = createECDH('prime256v1');
   ecdh.generateKeys();
@@ -213,9 +237,22 @@ export function encryptPayload(
 /** POST one encrypted push. 'gone' on 404/410 (drop the subscription); never throws. */
 export async function sendPush(target: PushTarget, payload: string, keys: VapidKeys, opts: SendOptions): Promise<SendOutcome> {
   if (!isAllowedEndpoint(target.endpoint)) return { result: 'error' };
+  const subject = resolveVapidSubject(opts.subject);
+  let body: Buffer;
   try {
-    const body = encryptPayload(target, Buffer.from(payload, 'utf8'));
-    const auth = vapidAuthHeader(target.endpoint, keys, opts.subject);
+    body = encryptPayload(target, Buffer.from(payload, 'utf8'));
+  } catch (err) {
+    console.warn('push encrypt failed:', err);
+    return { result: 'error' };
+  }
+  let auth: string;
+  try {
+    auth = vapidAuthHeader(target.endpoint, keys, subject);
+  } catch (err) {
+    console.warn('push vapid auth failed:', err);
+    return { result: 'error' };
+  }
+  try {
     const fetchImpl = opts.fetchImpl ?? fetch;
     const res = await fetchImpl(target.endpoint, {
       method: 'POST',
@@ -235,7 +272,8 @@ export async function sendPush(target: PushTarget, payload: string, keys: VapidK
     if (status >= 200 && status < 300) return { result: 'ok', status };
     if (status === 404 || status === 410) return { result: 'gone', status };
     return { result: 'error', status };
-  } catch {
+  } catch (err) {
+    console.warn('push send failed:', err);
     return { result: 'error' };
   }
 }

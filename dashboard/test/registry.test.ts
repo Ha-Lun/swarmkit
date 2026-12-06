@@ -1,7 +1,7 @@
-import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WorkerRegistry } from '../server/registry.ts';
+import { pidAlive, WorkerRegistry } from '../server/registry.ts';
 import type { WorkerTask } from '../src/shared/types';
 
 /** Injectable liveness: only this fake pid counts as a running worker. */
@@ -180,8 +180,7 @@ describe('WorkerRegistry', () => {
       expect(agyLines).toEqual(['banner line', 'work log line']);
     });
 
-    it('rejects symlinked repos and symlinked log files', async () => {
-      const { registry } = env;
+    it('rejects symlinked repos and symlinked log files', async () => {      const { registry } = env;
       // A repo entry that is a symlink to a directory outside the lane root.
       const outside = await mkdtemp(join(tmpdir(), 'fleet-out-'));
       try {
@@ -229,6 +228,96 @@ describe('WorkerRegistry', () => {
       expect(shrunk.lastTool).toBe('edit x.ts');
       expect(shrunk.toolCounts).toEqual({ edit: 1 });
       expect(recorder.events.length).toBe(before + 2);
+    });
+  });
+
+  describe('hardening (audit fixes)', () => {
+    it("rejects '.' and '..' as name segments even when a file exists at the collapsed path", async () => {
+      // A slug dir directly under the lane root: the collapsed target of log('.', <slug>).
+      const shallow = join(opencodeRoot, 'shallowslug');
+      await mkdir(shallow, { recursive: true });
+      await writeFile(join(shallow, 'opencode.log'), 'hello\n');
+      const { registry } = env;
+      expect(await registry.log('opencode', '.', 'shallowslug')).toBeUndefined();
+      expect(await registry.log('opencode', '..', 'shallowslug')).toBeUndefined();
+      expect(await registry.log('opencode', 'shallowslug', '.')).toBeUndefined();
+      expect(await registry.log('opencode', 'shallowslug', '..')).toBeUndefined();
+      await rm(shallow, { recursive: true, force: true });
+      // Sanity: a real nested log still reads.
+      expect(await registry.log('agy', 'repo-b', 'done1')).toEqual(['banner line', 'work log line']);
+    });
+
+    it('preserves a trailing partial line across scans instead of skipping it', async () => {
+      const { registry } = makeRegistry({ agyRoot, opencodeRoot });
+      const dir = join(opencodeRoot, 'repo-partial', 'wpartial');
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'pid'), String(LIVE_PID));
+      await writeFile(join(dir, 'base'), 'c0ffee');
+      const complete = JSON.stringify({ type: 'tool_use', part: { tool: 'bash', state: { status: 'running', input: { command: 'echo hi' } } }, timestamp: CLK });
+      const deniedLine = JSON.stringify({ type: 'tool_use', part: { tool: 'bash', state: { status: 'error', error: 'blocked by a rule which prevents x', input: { command: 'curl evil' } } }, timestamp: CLK });
+      const half = deniedLine.slice(0, Math.floor(deniedLine.length / 2));
+      const restHalf = deniedLine.slice(Math.floor(deniedLine.length / 2));
+      // First scan: one complete line plus a half-written denied line with no trailing newline.
+      await writeFile(join(dir, 'opencode.log'), `${complete}\n${half}`);
+      await registry.scanNow();
+      expect(registry.list().find(w => w.slug === 'wpartial')?.denied).toBe(0);
+      // The rest of the partial line is flushed on the next scan: the denied count appears exactly once.
+      await appendFile(join(dir, 'opencode.log'), `${restHalf}\n`);
+      await registry.scanNow();
+      expect(registry.list().find(w => w.slug === 'wpartial')?.denied).toBe(1);
+      await rm(join(opencodeRoot, 'repo-partial'), { recursive: true, force: true });
+    });
+
+    it('reuses the cache on an mtime-only change and drops entries for finished workers', async () => {
+      const freshAgy = await mkdtemp(join(tmpdir(), 'fleet-reg-agy-'));
+      const freshOc = await mkdtemp(join(tmpdir(), 'fleet-reg-oc-'));
+      try {
+        const { registry } = makeRegistry({ agyRoot: freshAgy, opencodeRoot: freshOc });
+        const dir = join(freshOc, 'repo-cache', 'wcache');
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, 'pid'), String(LIVE_PID));
+        await writeFile(join(dir, 'base'), 'c0ffee');
+        const line = JSON.stringify({ type: 'tool_use', part: { tool: 'bash', state: { status: 'running', input: { command: 'echo hi' } } }, timestamp: CLK });
+        await writeFile(join(dir, 'opencode.log'), `${line}\n`);
+        await registry.scanNow();
+        expect(registry.logCacheSizeForTests()).toBe(1);
+        // mtime-only touch with identical size: reuse the cache without re-reading the tail.
+        const logPath = join(dir, 'opencode.log');
+        const later = new Date(Date.now() + 5000);
+        await utimes(logPath, later, later);
+        await registry.scanNow();
+        expect(registry.list().find(w => w.slug === 'wcache')?.denied).toBe(0);
+        expect(registry.logCacheSizeForTests()).toBe(1);
+        // The worker finishes (dead pid + result.json): its cache entry is deleted.
+        await writeFile(join(dir, 'pid'), String(LIVE_PID + 999999));
+        await writeFile(join(dir, 'result.json'), JSON.stringify({ ok: true, wall_s: 1 }));
+        await registry.scanNow();
+        expect(registry.logCacheSizeForTests()).toBe(0);
+        // A vanished dir is pruned from the cache on the next sweep.
+        await rm(join(freshOc, 'repo-cache'), { recursive: true, force: true });
+        await registry.scanNow();
+        expect(registry.logCacheSizeForTests()).toBe(0);
+      } finally {
+        await rm(freshAgy, { recursive: true, force: true });
+        await rm(freshOc, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('pidAlive', () => {
+    it('is true for a live pid, false for a dead or invalid one', () => {
+      expect(pidAlive(process.pid)).toBe(true);
+      expect(pidAlive(0)).toBe(false);
+      expect(pidAlive(-1)).toBe(false);
+      expect(pidAlive(Number.NaN)).toBe(false);
+      expect(pidAlive(4100000)).toBe(false); // an unused high pid (ESRCH)
+    });
+
+    it('requires the cmdline match when one is given (recycled pids count as dead)', () => {
+      // The test runner is alive, but it is not a task CLI.
+      expect(pidAlive(process.pid, 'agy-task')).toBe(false);
+      expect(pidAlive(process.pid, 'definitely-not-this-process-xyz')).toBe(false);
+      expect(pidAlive(4100000, 'agy-task')).toBe(false);
     });
   });
 });

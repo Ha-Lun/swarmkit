@@ -4,6 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { DirError } from '../server/dirs.ts';
+import { configBase } from '../server/auth.ts';
 import { listStars, setStar, starsFilePath } from '../server/stars.ts';
 
 // Storage lives under $XDG_CONFIG_HOME (read at call time); the starred dirs
@@ -139,6 +140,19 @@ describe('stars', () => {
     const entries = await readdir(path.dirname(starsFilePath()));
     expect(entries.filter(f => f.endsWith('.tmp'))).toEqual([]);
     await rm(starsFilePath(), { force: true });
+  });
+
+  it('shares configBase with auth: a relative XDG_CONFIG_HOME is ignored', async () => {
+    const previous = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = 'relative/path';
+    try {
+      expect(starsFilePath()).toBe(path.join(configBase(), 'swarmkit', 'starred.json'));
+      expect(path.isAbsolute(starsFilePath())).toBe(true);
+      expect(starsFilePath()).toBe(path.join(homedir(), '.config', 'swarmkit', 'starred.json'));
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previous;
+    }
   });
 });
 

@@ -252,9 +252,17 @@ export async function writtenArtifacts(sessionId: string, cwd: string, paths: It
   const seen = new Set<string>();
   const out: WrittenArtifact[] = [];
   for (const p of paths) {
+    const abs = path.resolve(cwd, p);
+    // lstat BEFORE realpath: a symlink must be detected here, since realpath dereferences it.
+    try {
+      const lst = await lstat(abs);
+      if (lst.isSymbolicLink()) continue;
+    } catch {
+      continue; // Missing or unreadable.
+    }
     let real: string;
     try {
-      real = await realpath(path.resolve(cwd, p));
+      real = await realpath(abs);
     } catch {
       continue; // Missing or unreadable.
     }

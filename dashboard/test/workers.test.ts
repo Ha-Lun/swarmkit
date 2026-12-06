@@ -341,4 +341,36 @@ describe('pollWorkers', () => {
       await rm(dir2, { recursive: true, force: true });
     }
   });
+
+  it('marks a recycled pid (live process, wrong cmdline) as error instead of running', async () => {
+    const { spawn } = await import('node:child_process');
+    const dir2 = await mkdtemp(join(tmpdir(), 'fleet-recycled-'));
+    const home = join(dir2, 'home');
+    const rootA = join(home, 'alpha');
+    await mkdir(join(rootA, '.git'), { recursive: true });
+    const keyA = repoKeyOf(rootA);
+    // A live process that is not a task CLI: kill(pid, 0) succeeds but the
+    // /proc cmdline has no 'agy-task', so pidAlive (and taskDied) count it as dead.
+    const child = spawn('sleep', ['30']);
+    expect(child.pid).toBeDefined();
+    const old = process.env.AGY_TASK_DIR;
+    process.env.AGY_TASK_DIR = dir2;
+    try {
+      await mkdir(join(dir2, keyA, 'recycled'), { recursive: true });
+      await writeFile(join(dir2, keyA, 'recycled', 'pid'), String(child.pid));
+      const tree = createTree('wtest', { startedAt: Date.now() });
+      tree.cwd = rootA;
+      tree.nodes.set('w10', agyWorkerNode('w10', 'recycled'));
+      const events = await pollWorkers(tree);
+      const node = tree.nodes.get('w10')!;
+      expect(node.status).toBe('error');
+      expect(node.endedAt).toBeDefined();
+      expect(events.some((e) => e.type === 'node.upsert' && (e as { node: { id: string } }).node.id === 'w10')).toBe(true);
+    } finally {
+      child.kill('SIGKILL');
+      if (old === undefined) delete process.env.AGY_TASK_DIR;
+      else process.env.AGY_TASK_DIR = old;
+      await rm(dir2, { recursive: true, force: true });
+    }
+  });
 });

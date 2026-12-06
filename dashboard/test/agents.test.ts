@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { listAgents } from '../server/agents.ts';
+import { listAgents, MAX_AGENT_FILE_BYTES } from '../server/agents.ts';
 
 // Live under $HOME so the project <cwd> validity check ("directory under $HOME") passes.
 const home = mkdtempSync(path.join(homedir(), 'fleet-agents-'));
@@ -61,5 +61,15 @@ describe('listAgents', () => {
     const userOnly = await listAgents();
     expect(userOnly.map(a => a.name)).toEqual(['Alpha', 'b']);
     expect(userOnly.every(a => a.scope === 'user')).toBe(true);
+  });
+
+  it('skips agent files larger than 64 KB', async () => {
+    expect(MAX_AGENT_FILE_BYTES).toBe(64 * 1024);
+    process.env.AGENTS_HOME = agentsHome;
+    seedUserAgents();
+    writeFileSync(path.join(agentsHome, 'big.md'), `---\nname: Big\n---\n${'x'.repeat(MAX_AGENT_FILE_BYTES + 1)}\n`);
+
+    const agents = await listAgents();
+    expect(agents.map(a => a.name)).toEqual(['Alpha', 'b']);
   });
 });

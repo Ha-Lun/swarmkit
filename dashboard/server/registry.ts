@@ -1,6 +1,7 @@
 // Workers registry: scans agy-task / opencode-task task dirs (<root>/<repo>/<slug>/) and
 // reports their live state, mirroring scripts/agy-task (see alive(), list_extra(), tool_failure()).
 import { lstat, readdir, readFile, stat } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 import { realpath } from 'node:fs/promises';
@@ -52,19 +53,33 @@ interface LogCacheEntry extends ParsedLog {
   rest: Buffer;
 }
 
-/** Default liveness check, exactly scripts/agy-task's alive(): the pid must be a live task CLI. */
-async function defaultIsAlive(pid: number): Promise<boolean> {
+/**
+ * Synchronous liveness probe: the pid exists (process.kill(pid, 0) succeeds or fails with
+ * EPERM) and, when `match` is given and /proc/<pid>/cmdline is readable, the cmdline
+ * contains it (so a recycled pid running something else counts as dead).
+ */
+export function pidAlive(pid: number, match?: string): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-  } catch {
-    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    // EPERM: the process exists but we may not signal it. ESRCH (and anything else): dead.
+    if (code !== 'EPERM') return false;
   }
+  if (!match) return true;
   try {
-    const cmdline = await readFile(`/proc/${pid}/cmdline`);
-    return cmdline.includes('agy-task') || cmdline.includes('opencode-task');
+    const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    return cmdline.includes(match);
   } catch {
-    return false;
+    // No /proc (not Linux) or unreadable: fall back to the kill result (alive).
+    return true;
   }
+}
+
+/** Default liveness check, exactly scripts/agy-task's alive(): the pid must be a live task CLI. */
+async function defaultIsAlive(pid: number): Promise<boolean> {
+  return pidAlive(pid, 'agy-task') || pidAlive(pid, 'opencode-task');
 }
 
 async function readText(path: string): Promise<string | undefined> {
@@ -171,6 +186,11 @@ export class WorkerRegistry {
     return this.cached;
   }
 
+  /** Test hook: how many incremental opencode.log entries are cached. */
+  logCacheSizeForTests(): number {
+    return this.logCache.size;
+  }
+
   private laneRoot(lane: Lane): string {
     if (lane === 'agy') {
       return this.agyRoot ?? process.env.AGY_TASK_DIR ?? join(homedir(), '.agy-tasks');
@@ -185,6 +205,7 @@ export class WorkerRegistry {
     try {
       const workers: WorkerTask[] = [];
       const now = Date.now();
+      const visited = new Set<string>();
       for (const lane of LANES) {
         const root = this.laneRoot(lane);
         let repos: Dirent[];
@@ -207,6 +228,7 @@ export class WorkerRegistry {
             try {
               const dirSt = await stat(dir);
               if (now - dirSt.mtimeMs > FRESH_MS) continue;
+              visited.add(dir);
               const task = await this.readTask(lane, repoEntry.name, slugEntry.name, dir, dirSt.mtimeMs);
               if (task) workers.push(task);
             } catch {
@@ -220,6 +242,10 @@ export class WorkerRegistry {
         const rb = b.state === 'running' ? 0 : 1;
         return ra - rb || b.startedAt - a.startedAt;
       });
+      // Drop incremental log state for dirs that vanished or aged out of the sweep.
+      for (const key of this.logCache.keys()) {
+        if (!visited.has(key)) this.logCache.delete(key);
+      }
       // Change detection via the fields that can move, in 5 s elapsed buckets, not full JSON.
       const sig = signatureOf(workers);
       if (sig !== this.lastSig) {
@@ -284,10 +310,13 @@ export class WorkerRegistry {
         toolCounts = parsedLog.toolCounts;
         lastTool = parsedLog.lastTool;
       }
-    } else if (!running && resultText !== undefined) {
-      // no longer running: the cached incremental log state is obsolete then
-      const deniedActions = result.denied_actions;
-      denied = Array.isArray(deniedActions) ? deniedActions.length : 0;
+    } else if (!running) {
+      // No longer running: the cached incremental log state is obsolete, drop it.
+      this.logCache.delete(dir);
+      if (resultText !== undefined) {
+        const deniedActions = result.denied_actions;
+        denied = Array.isArray(deniedActions) ? deniedActions.length : 0;
+      }
     }
 
     const model = str(result.model) ?? str(opts.model);
@@ -344,7 +373,13 @@ export class WorkerRegistry {
     if (cached && st.size >= cached.offset) {
       // Only bytes past the cached partial tail are new.
       const readFrom = cached.offset + cached.rest.length;
-      if (st.size >= readFrom) {
+      if (st.size === readFrom) {
+        // mtime-only change with no new bytes: reuse the cache without re-reading the tail.
+        const entry: LogCacheEntry = { ...cached, mtimeMs: st.mtimeMs, size: st.size };
+        this.logCache.set(dir, entry);
+        return entry;
+      }
+      if (st.size > readFrom) {
         const appended = await readRange(path, readFrom, st.size - readFrom).catch(() => undefined);
         if (appended) {
           const buf = Buffer.concat([cached.rest, appended]);
@@ -391,15 +426,17 @@ export class WorkerRegistry {
       }
     }
     const { lines, rest } = extractLines(buf);
+    const hadLines = lines.length > 0;
     // best-effort: also parse a trailing partial line (a rewritten log may end without '\n')
-    if (lines.length === 0 && rest.length > 0) lines.push(rest.toString('utf8'));
+    if (!hadLines && rest.length > 0) lines.push(rest.toString('utf8'));
     const parsed = parseOpencodeLog(lines.join('\n'));
     const entry: LogCacheEntry = {
       ...parsed,
       mtimeMs: st.mtimeMs,
       size: st.size,
-      offset: cutAt + buf.length, // fully consumed (the tail spec covers the partial line)
-      rest: Buffer.alloc(0),
+      // Keep an unconsumed trailing partial line for the next append instead of skipping it.
+      offset: hadLines ? cutAt + buf.length - rest.length : cutAt + buf.length,
+      rest: hadLines ? rest : Buffer.alloc(0),
     };
     this.logCache.set(dir, entry);
     return entry;
@@ -412,6 +449,7 @@ export class WorkerRegistry {
   async log(lane: string, repo: string, slug: string): Promise<string[] | undefined> {
     if (lane !== 'agy' && lane !== 'opencode') return undefined;
     if (!NAME_RE.test(repo) || !NAME_RE.test(slug)) return undefined;
+    if (repo === '.' || repo === '..' || slug === '.' || slug === '..') return undefined;
     const root = this.laneRoot(lane);
     let rootReal: string;
     let targetReal: string;

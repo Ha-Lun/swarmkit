@@ -1,10 +1,13 @@
 // Web Push sender: RFC 8291 vector, VAPID header, endpoint checks, sendPush, round trip.
 import { createDecipheriv, createECDH, createHmac, createPublicKey, randomBytes, verify } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import {
+  DEFAULT_VAPID_SUBJECT,
   encryptPayload,
   generateVapidKeys,
   isAllowedEndpoint,
+  resolveVapidSubject,
+  resetVapidSubjectWarningForTests,
   sendPush,
   validatePushTarget,
   vapidAuthHeader,
@@ -182,6 +185,27 @@ describe('isAllowedEndpoint / validatePushTarget', () => {
   });
 });
 
+describe('resolveVapidSubject', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetVapidSubjectWarningForTests();
+  });
+
+  it('passes valid mailto: and https: subjects through', () => {
+    expect(resolveVapidSubject('mailto:admin@example.com')).toBe('mailto:admin@example.com');
+    expect(resolveVapidSubject('https://example.com/app')).toBe('https://example.com/app');
+    expect(resolveVapidSubject(`  mailto:admin@example.com  `)).toBe('mailto:admin@example.com');
+  });
+
+  it('falls back to the default with exactly one warning for an invalid subject', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(resolveVapidSubject('user@example.com')).toBe(DEFAULT_VAPID_SUBJECT);
+    expect(resolveVapidSubject('user@example.com')).toBe(DEFAULT_VAPID_SUBJECT);
+    expect(resolveVapidSubject('http://example.com/x')).toBe(DEFAULT_VAPID_SUBJECT);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('sendPush', () => {
   const keys = () => generateVapidKeys();
 
@@ -235,6 +259,34 @@ describe('sendPush', () => {
       result: 'error',
     });
     expect(called).toBe(false);
+  });
+
+  it('falls back to the default subject for an invalid one (one warning, fetch still runs)', async () => {
+    resetVapidSubjectWarningForTests();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const capture: { url?: string; init?: Record<string, unknown> } = {};
+    const out = await sendPush(validTarget(), '{"title":"hi"}', keys(), {
+      subject: 'user@example.com',
+      fetchImpl: fakeFetch(201, capture),
+    });
+    expect(out).toEqual({ result: 'ok', status: 201 });
+    const init = capture.init as { headers: Record<string, string> };
+    expect(init.headers['Authorization'].startsWith('vapid t=')).toBe(true);
+    expect(warn).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+  });
+
+  it('logs a warning instead of silently swallowing a vapid auth error', async () => {
+    resetVapidSubjectWarningForTests();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const badKeys = { publicKey: '!!!not-base64!!!', privateKey: 'also-bad' };
+    const out = await sendPush(validTarget(), 'x', badKeys, {
+      subject: 'mailto:a@example.com',
+      fetchImpl: fakeFetch(201, {}),
+    });
+    expect(out).toEqual({ result: 'error' });
+    expect(warn).toHaveBeenCalled();
+    vi.restoreAllMocks();
   });
 });
 

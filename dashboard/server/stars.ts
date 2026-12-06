@@ -2,8 +2,8 @@
 // array of absolute paths in $XDG_CONFIG_HOME/swarmkit/starred.json.
 import { mkdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import os from 'node:os';
 import path from 'node:path';
+import { configBase } from './auth.ts';
 import { DirError } from './dirs.ts';
 import { resolveDirInHome } from './paths.ts';
 
@@ -12,11 +12,6 @@ const MAX_STARS = 50;
 
 /** Serialises concurrent setStar writers so two toggles cannot clobber each other. */
 let writeChain: Promise<void> = Promise.resolve();
-
-function configBase(): string {
-  const xdg = process.env.XDG_CONFIG_HOME?.trim();
-  return xdg ? path.resolve(xdg) : path.join(os.homedir(), '.config');
-}
 
 /** Storage file: $XDG_CONFIG_HOME/swarmkit/starred.json, default ~/.config/swarmkit/starred.json. */
 export function starsFilePath(): string {

@@ -266,6 +266,19 @@ describe('writtenArtifacts and resolveWritten', () => {
     expect(await resolveWritten(cwd, ['link.txt'], link)).toBeUndefined();
   });
 
+  it('skips a symlink pointing at another file in the same cwd', async () => {
+    const cwd = mkdtempSync(path.join(scratch, 'worklink-'));
+    const target = path.join(cwd, 'target.txt');
+    writeFileSync(target, 'content');
+    const link = path.join(cwd, 'link.txt');
+    symlinkSync(target, link);
+    // Only the link is recorded: the old lstat-after-realpath check saw the
+    // dereferenced target and listed it; the lstat-before-realpath check skips it.
+    expect(await writtenArtifacts('s1', cwd, ['link.txt'])).toEqual([]);
+    // The plain file itself still lists.
+    expect((await writtenArtifacts('s1', cwd, ['target.txt', 'link.txt'])).map(w => w.rel)).toEqual(['target.txt']);
+  });
+
   it('resolveWritten opens only recorded entries, absolute and inside', async () => {
     const cwd = mkdtempSync(path.join(scratch, 'work3-'));
     const a = path.join(cwd, 'a.txt');
