@@ -74,7 +74,9 @@ export function TerminalComposer({ session, onSend }: Props) {
             placeholder="Sends into your terminal session…"
             title="Enter to send, Shift+Enter for a new line"
             value={text}
-            disabled={disabled}
+            // readOnly (not disabled) while the terminal is busy: iOS keeps the
+            // keyboard up and the text stays selectable; only sending is blocked.
+            readOnly={disabled}
             onChange={(e) => {
               setText(e.target.value);
               secretGuard.reset();
@@ -111,7 +113,7 @@ export function TerminalComposer({ session, onSend }: Props) {
             ) : (
               <span className="continue-hint">Sends into your terminal session</span>
             )}
-            <MicButton dictation={dictation} disabled={disabled} />
+            <MicButton dictation={dictation} disabled={busy} />
             <button type="button" className="btn btn-primary btn-sm" disabled={disabled || text.trim().length === 0} onClick={() => void send()}>
               {busy ? 'sending…' : 'send'}
             </button>

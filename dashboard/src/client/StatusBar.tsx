@@ -34,11 +34,14 @@ interface Props {
   usage?: UsageReport;
   usageLoading: boolean;
   onRefreshUsage: () => void;
+  /** A failed usage poll keeps the report but marks it stale (with when it landed). */
+  usageStale?: boolean;
+  usageUpdatedAt?: number | null;
   onOpenWorkers: () => void;
   onOpenArchive: () => void;
 }
 
-export function StatusBar({ sessions, workers, connected, usage, usageLoading, onRefreshUsage, onOpenWorkers, onOpenArchive }: Props) {
+export function StatusBar({ sessions, workers, connected, usage, usageLoading, onRefreshUsage, usageStale = false, usageUpdatedAt = null, onOpenWorkers, onOpenArchive }: Props) {
   const runningWorkers = workers.filter((w) => w.state === 'running').length;
   const archived = sessions.filter((s) => s.resumable === true).length;
 
@@ -112,7 +115,7 @@ export function StatusBar({ sessions, workers, connected, usage, usageLoading, o
           </button>
           {open && (
             <div className="usage-pop" role="dialog" aria-label="Usage">
-              <UsagePanel report={usage ?? null} loading={usageLoading} onRefresh={onRefreshUsage} />
+              <UsagePanel report={usage ?? null} loading={usageLoading} onRefresh={onRefreshUsage} stale={usageStale} updatedAt={usageUpdatedAt} />
             </div>
           )}
         </div>

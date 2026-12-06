@@ -64,13 +64,17 @@ describe('startPresence', () => {
     await vi.advanceTimersByTimeAsync(PRESENCE_INTERVAL_MS);
   });
 
-  it('stop removes listeners and the timer', () => {
+  it('stop removes listeners and the timer, after reporting the tab as gone', () => {
     const presence = vi.fn().mockResolvedValue({ ok: true });
     const { env, listeners } = fakeEnv();
     const stop = startPresence({ presence }, env);
     stop();
+    // Cleanup reports the same hidden-tab report as pagehide, so the server
+    // stops holding terminal prompts for a tab that is going away.
+    expect(presence).toHaveBeenLastCalledWith({ visible: false, id: 'tab-1' }, true);
+    const calls = presence.mock.calls.length;
     vi.advanceTimersByTime(PRESENCE_INTERVAL_MS * 2);
-    expect(presence).toHaveBeenCalledTimes(1);
+    expect(presence).toHaveBeenCalledTimes(calls);
     expect([...listeners.values()].every((set) => set.size === 0)).toBe(true);
   });
 

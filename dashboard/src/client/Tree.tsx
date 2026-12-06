@@ -213,6 +213,13 @@ interface View {
   z: number;
 }
 
+/** Which canvas movements retire auto-fit: real user pans/zooms only. A programmatic
+ *  `reveal` (keyboard focus landing on an off-screen card, the opened agent) must not,
+ *  or tabbing through cards disables auto-fit forever. */
+export function retiresAutoFit(source: 'wheel' | 'drag' | 'pinch' | 'reveal'): boolean {
+  return source === 'wheel' || source === 'drag' || source === 'pinch';
+}
+
 const isLive = (state: Status) => state === 'running' || state === 'waiting';
 
 export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, onOpen, onDecide, untrusted, cwd }: Props) {
@@ -310,7 +317,9 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
   }, [layout.w, layout.h, layout.rootCx]);
 
   // Auto-fit on mount and whenever the layout size changes (nodes appearing,
-  // cards growing), unless the user has panned/zoomed manually.
+  // cards growing), unless the user has panned/zoomed manually. The re-reveal
+  // after fit() lives below, next to reveal(): fit() centres the whole map,
+  // which would snap back a code-driven reveal the next ResizeObserver pass fires.
   useEffect(() => {
     if (!userMoved.current) fit();
   }, [fit]);
@@ -327,7 +336,7 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
       const left = p.x * v.z + v.x;
       const top = p.y * v.z + v.y;
       if (left >= 0 && top >= 0 && left + CARD_W * v.z <= width && top + h * v.z <= r.height) return v;
-      userMoved.current = true;
+      // A programmatic pan: auto-fit stays armed (see retiresAutoFit).
       return { ...v, x: width / 2 - (p.x + CARD_W / 2) * v.z, y: r.height / 2 - (p.y + h / 2) * v.z };
     });
   }, []);
@@ -344,7 +353,24 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
     reveal(p, heights[openNodeId] ?? NOMINAL_H);
   }, [openNodeId, placedById, heights, reveal]);
 
+  // After a fit() re-centres the whole map, a code-driven reveal target (opened
+  // agent, keyboard-focused card) would snap back to the root on the next
+  // ResizeObserver pass — and since revealed.current is already set, nothing
+  // would re-reveal it. Pan back to the target after fitting instead.
+  useEffect(() => {
+    if (userMoved.current) return;
+    const active = document.activeElement;
+    const focused =
+      active && wrapRef.current?.contains(active)
+        ? active.closest('.node')?.getAttribute('data-node-id')
+        : null;
+    const targetId = openNodeId ?? focused;
+    const p = targetId ? placedById.get(targetId) : undefined;
+    if (targetId && p) reveal(p, heights[targetId] ?? NOMINAL_H);
+  }, [fit, openNodeId, placedById, heights, reveal]);
+
   const zoomBy = useCallback((factor: number) => {
+    // Explicit zoom buttons: a real user gesture.
     userMoved.current = true;
     setView((v) => {
       const z = Math.min(MAX_Z, Math.max(MIN_Z, v.z * factor));
@@ -365,7 +391,7 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
       const target = e.target as Element | null;
       if (target && typeof target.closest === 'function' && target.closest('.perm, textarea, pre')) return;
       e.preventDefault();
-      userMoved.current = true;
+      if (retiresAutoFit('wheel')) userMoved.current = true;
       if (e.ctrlKey || e.metaKey) {
         const r = el.getBoundingClientRect();
         const px = e.clientX - r.left;
@@ -413,7 +439,7 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
       if (pts.size === 1) {
         if (!dragMoved.current && Math.abs(e.clientX - prev.sx) + Math.abs(e.clientY - prev.sy) > 5) {
           dragMoved.current = true;
-          userMoved.current = true;
+          if (retiresAutoFit('drag')) userMoved.current = true;
           wrapRef.current?.classList.add('is-dragging');
         }
         if (!dragMoved.current) return;
@@ -431,7 +457,7 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
       if (g && g.dist > 0) {
         e.preventDefault();
         dragMoved.current = true;
-        userMoved.current = true;
+        if (retiresAutoFit('pinch')) userMoved.current = true;
         const panX = mx - g.mx;
         const panY = my - g.my;
         setView((v) => {

@@ -5,6 +5,7 @@
 // innerHTML is never used for author-supplied content.
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
+import { chunkGuardStorage, chunkReloadDecision } from './chunkReload';
 
 const CODE_LIMIT = 20_000;
 
@@ -20,8 +21,20 @@ export function Mermaid({ code }: { code: string }): ReactElement {
     if (code.length > CODE_LIMIT) return;
     let cancelled = false;
     const render = async (): Promise<void> => {
+      let mod: typeof import('mermaid');
       try {
-        const mod = await import('mermaid');
+        mod = await import('mermaid');
+      } catch {
+        // A failed dynamic import (not a render error) after a redeploy is a
+        // stale chunk: reload once through the shared guard, otherwise show
+        // the diagram error. A throwing storage shows the error (no loop).
+        if (!cancelled) {
+          if (chunkReloadDecision(Date.now(), chunkGuardStorage()) === 'reload') window.location.reload();
+          else setFailed(true);
+        }
+        return;
+      }
+      try {
         const mermaid = mod.default;
         if (!mermaidInitialized) {
           mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark' });

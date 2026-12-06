@@ -4,16 +4,27 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { FleetBackend, Guard } from './api';
 import type { UsageLimit, UsageReport } from '../shared/types';
-import { fmtClockShort, fmtResetIn, fmtTokens, GO_WINDOW_LABELS, usageTone } from './format';
+import { fmtClockShort, fmtResetIn, fmtTokens, GO_WINDOW_LABELS, parseIso, relTime, usageTone } from './format';
 import { RefreshIcon } from './icons';
+
+/** "stale · updated 5m ago": names a report kept through a failed poll. Pure for tests. */
+export function staleUsageLabel(updatedAt: number | string | null | undefined, now: number): string {
+  const t = typeof updatedAt === 'string' ? parseIso(updatedAt) : updatedAt;
+  if (typeof t !== 'number' || !Number.isFinite(t)) return 'stale · updated just now';
+  return `stale · updated ${relTime(t, now)}`;
+}
 
 /** Fetch on mount, then every 60s while `active` and visible; refetch when the tab becomes visible. */
 export function useUsage(
   backend: FleetBackend,
   guard: Guard,
   active: boolean,
-): { report: UsageReport | null; loading: boolean; refresh: () => void } {
+): { report: UsageReport | null; loading: boolean; refresh: () => void; stale: boolean; updatedAt: number | null } {
   const [report, setReport] = useState<UsageReport | null>(null);
+  // A failed poll keeps the last report but marks it stale (with when it landed),
+  // so the UI can say so instead of passing it off as current.
+  const [stale, setStale] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   // Request sequence: only the newest in-flight response may call setReport.
   const seq = useRef(0);
   const alive = useRef(true);
@@ -30,9 +41,17 @@ export function useUsage(
       const id = ++seq.current;
       guard(backend.usage(refresh))
         .then((r) => {
-          if (alive.current && r && id === seq.current) setReport(r);
+          if (alive.current && r && id === seq.current) {
+            setReport(r);
+            setUpdatedAt(Date.now());
+            setStale(false);
+          }
         })
-        .catch(() => undefined); // stale report stays; a 401 flips the UI via guard
+        .catch(() => {
+          // A 401 flips the UI via guard; any other failure keeps the last
+          // report but marks it stale instead of showing it as current.
+          if (alive.current && id === seq.current) setStale(true);
+        });
     },
     [active, backend, guard],
   );
@@ -57,7 +76,7 @@ export function useUsage(
   const refresh = useCallback(() => pull(true), [pull]);
 
   // `loading` is derived: the very first report hasn't landed yet while we poll.
-  return { report, loading: report === null && active, refresh };
+  return { report, loading: report === null && active, refresh, stale, updatedAt };
 }
 
 function UsageCard({ source, title, children }: { source: string; title: string; children: ReactNode }) {
@@ -270,10 +289,19 @@ export function UsagePanel({
   report,
   loading,
   onRefresh,
+  stale = false,
+  updatedAt = null,
+  now,
 }: {
   report: UsageReport | null;
   loading: boolean;
   onRefresh: () => void;
+  /** A failed poll kept this report: name it stale instead of showing it as current. */
+  stale?: boolean;
+  /** When the report landed (ms epoch); falls back to the report's own asOf. */
+  updatedAt?: number | null;
+  /** Clock for the relative age; defaults to Date.now() at render. */
+  now?: number;
 }) {
   // The agy window lives here (not in the card) so it survives card remounts.
   const [agyDays, setAgyDays] = useState(1);
@@ -289,6 +317,7 @@ export function UsagePanel({
   }
   const asOf = report.claude.asOf ?? report.opencode.asOf ?? report.agy.asOf;
   const asOfLabel = asOf ? fmtClockShort(asOf) : '';
+  const showStale = stale && report !== null;
   return (
     <div className="usage">
       <p className="sr-only" aria-live="polite">
@@ -300,7 +329,16 @@ export function UsagePanel({
         <AgyCard a={report.agy} days={agyDays} onDays={setAgyDays} />
       </div>
       <div className="usage-foot">
-        {asOfLabel ? <span className="usage-asof muted">as of {asOfLabel}</span> : null}
+        {showStale ? (
+          <span className="usage-asof muted" role="status">
+            {staleUsageLabel(updatedAt ?? asOf, now ?? Date.now())} ·{' '}
+            <button type="button" className="linklike" onClick={onRefresh}>
+              Retry
+            </button>
+          </span>
+        ) : (
+          asOfLabel ? <span className="usage-asof muted">as of {asOfLabel}</span> : null
+        )}
         <button
           type="button"
           className="icon-btn usage-refresh"

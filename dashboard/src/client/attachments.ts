@@ -1,7 +1,7 @@
 // Pending image and file attachments for the composer, continue and start forms.
 // Pure helpers (fitWithin, checkFiles, checkOtherFiles) are DOM-free so vitest can cover them;
 // the hook itself does canvas downscaling (images) and FileReader reads (files) in the browser.
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClipboardEvent, DragEvent } from 'react';
 import { MAX_ATTACHMENTS, MAX_ATTACHMENT_TOTAL_BYTES, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES } from '../shared/types';
 import type { FileAttachment, ImageAttachment, ImageMediaType } from '../shared/types';
@@ -303,6 +303,14 @@ export function useAttachments(): UseAttachments {
   filesRef.current = files;
 
   const pendingCount = (): number => itemsRef.current.length + filesRef.current.length + inFlight.current + filesInFlight.current;
+
+  // Previews revoked by remove()/clear() on explicit actions still leak when the
+  // composer unmounts with a pending tray (navigating away without sending):
+  // revoke whatever is left. clear(true) already emptied the ref, so a handoff
+  // that took over the URLs is untouched.
+  useEffect(() => () => {
+    for (const p of itemsRef.current) URL.revokeObjectURL(p.previewUrl);
+  }, []);
 
   const remove = useCallback((id: string) => {
     setItems((prev) => {

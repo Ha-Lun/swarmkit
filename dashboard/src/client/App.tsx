@@ -1,7 +1,7 @@
 // Top-level app: routing state and chrome (the backend is resolved in main.tsx).
 import { Component, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
-import type { DecideOptions, GitInfo, PermissionRequest, SessionSummary, WorkerTask } from '../shared/types';
+import type { DecideOptions, GitInfo, PermissionRequest, SessionDetail, SessionSummary, WorkerTask } from '../shared/types';
 import { ApiError, authenticate } from './api';
 import type { FleetBackend, Guard } from './api';
 import { Archive } from './Archive';
@@ -59,13 +59,39 @@ function useTicker(active: boolean): number {
   return now;
 }
 
+/** An input whose focus means the user may be typing (raises the keyboard). */
+const TEXT_ENTRY_INPUTS: ReadonlySet<string> = new Set(['text', 'password', 'search', 'email', 'url', 'tel', 'number']);
+
+/** A focused text input, textarea or contenteditable: the keyboard may be up. Pure for tests. */
+export function isTextEntry(active: { tagName?: unknown; type?: unknown; isContentEditable?: unknown } | null | undefined): boolean {
+  if (!active) return false;
+  if (active.isContentEditable === true) return true;
+  const tag = typeof active.tagName === 'string' ? active.tagName.toUpperCase() : '';
+  if (tag === 'TEXTAREA') return true;
+  if (tag !== 'INPUT') return false;
+  // Checkbox, radio, buttons and range take focus but never raise the keyboard.
+  const t = typeof active.type === 'string' && active.type ? active.type.toLowerCase() : 'text';
+  return TEXT_ENTRY_INPUTS.has(t);
+}
+
+/** Pinch-zoom also shrinks the visual viewport: only count the gap as a keyboard
+ *  inset while the user is typing, otherwise zooming hides the status bar. Pure for tests. */
+export function keyboardInset(
+  innerHeight: number,
+  viewportHeight: number,
+  active: { tagName?: unknown; type?: unknown; isContentEditable?: unknown } | null | undefined,
+): number {
+  if (!isTextEntry(active)) return 0;
+  return Math.max(0, Math.round(innerHeight - viewportHeight));
+}
+
 /** Pad the composer zone above the on-screen keyboard (visualViewport, iOS-safe). */
 function useKeyboardInset(): void {
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
     const apply = () => {
-      const kb = Math.max(0, Math.round(window.innerHeight - vv.height));
+      const kb = keyboardInset(window.innerHeight, vv.height, document.activeElement);
       document.documentElement.style.setProperty('--kb', `${kb}px`);
       // the status bar sits below the composer: hide it while the keyboard is up
       document.documentElement.classList.toggle('kb-open', kb > 0);
@@ -73,9 +99,16 @@ function useKeyboardInset(): void {
     apply();
     vv.addEventListener('resize', apply);
     vv.addEventListener('scroll', apply);
+    // Focus alone changes the inset (pinch-zoom never fires resize): recompute on
+    // focus moves too. focusout reads the stale element, so defer past the switch.
+    const onFocusOut = () => queueMicrotask(apply);
+    document.addEventListener('focusin', apply);
+    document.addEventListener('focusout', onFocusOut);
     return () => {
       vv.removeEventListener('resize', apply);
       vv.removeEventListener('scroll', apply);
+      document.removeEventListener('focusin', apply);
+      document.removeEventListener('focusout', onFocusOut);
     };
   }, []);
 }
@@ -583,6 +616,36 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
     [guard],
   );
 
+  // One owner for every detail GET: each launch is stamped with a shared sequence
+  // and only the latest response for its id lands, so an older, slower response
+  // can never overwrite newer data. Responses after unmount are ignored.
+  const detailSeq = useRef(0);
+  const detailFlight = useRef<{ id: string; seq: number } | null>(null);
+  const detailQueued = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => () => {
+    mountedRef.current = false;
+  }, []);
+  const launchDetail = useCallback(
+    (id: string): Promise<{ detail: SessionDetail | undefined; latest: boolean }> => {
+      const seq = ++detailSeq.current;
+      detailFlight.current = { id, seq };
+      return guard(backend.detail(id)).then(
+        (d) => {
+          if (!mountedRef.current) return { detail: undefined, latest: false };
+          if (detailFlight.current?.seq !== seq) return { detail: undefined, latest: false };
+          detailFlight.current = null;
+          return { detail: d ?? undefined, latest: true };
+        },
+        () => {
+          if (detailFlight.current?.seq === seq) detailFlight.current = null;
+          return { detail: undefined, latest: true as const };
+        },
+      );
+    },
+    [backend, guard],
+  );
+
   useKeyboardInset();
 
   // Usage report shared by the landing panel and the sidebar pill.
@@ -603,14 +666,14 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
           // anything missed while offline lands.
           const sel = stateRef.current.selectedId;
           if (sel) {
-            guardSilent(backend.detail(sel)).then((d) => {
-              if (d) dispatch({ type: 'detail', detail: d });
+            void launchDetail(sel).then(({ detail }) => {
+              if (detail) dispatch({ type: 'detail', detail });
             });
           }
         }
       },
     );
-  }, [backend, guardSilent]);
+  }, [backend, launchDetail]);
 
   // Initial session list (the hello event also refreshes it).
   useEffect(() => {
@@ -680,15 +743,37 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
       setActiveAgentId('root');
       setReturnStay(false);
     }
-    if (state.selectedId && !state.details[state.selectedId]) {
-      guard(backend.detail(state.selectedId))
-        .then((d) => {
-          if (d) dispatch({ type: 'detail', detail: d });
-          else setLoadError(true);
-        })
-        .catch(() => setLoadError(true));
+    const id = state.selectedId;
+    if (id == null) return;
+    if (detailQueued.current != null && detailQueued.current !== id) detailQueued.current = null;
+    if (detailFlight.current?.id === id) {
+      // A GET for this id is already in flight: coalesce to it, plus at most one
+      // queued follow-up for events that land meanwhile. The reducer clears the
+      // stale flag when a detail lands, so the queued run covers the gap.
+      if (state.details[id] != null && (state.staleDetail[id] ?? 0) > 0) detailQueued.current = id;
+      return;
     }
-  }, [state.selectedId, state.details, backend, guard, retryNonce]);
+    const needsInitial = state.details[id] == null;
+    if (!needsInitial && (state.staleDetail[id] ?? 0) <= 0 && detailQueued.current !== id) return;
+    detailQueued.current = null;
+    void launchDetail(id).then(({ detail, latest }) => {
+      if (!latest) return; // out-of-order or after cleanup: a newer GET owns this id
+      if (detail) {
+        dispatch({ type: 'detail', detail });
+        setLoadError(false);
+      } else if (needsInitial) {
+        setLoadError(true);
+      }
+      // A failed catch-up keeps its stale flag: the next missed event retries.
+    });
+  }, [state.selectedId, state.details, state.staleDetail, backend, guard, launchDetail, retryNonce]);
+
+  // A removed-while-selected session raises a transient notice: clear it after a few seconds.
+  useEffect(() => {
+    if (!state.notice) return;
+    const t = window.setTimeout(() => dispatch({ type: 'notice', notice: null }), 5000);
+    return () => window.clearTimeout(t);
+  }, [state.notice]);
 
   // Git state of the open session's cwd: refetched on open, on status changes and every 10 s while visible,
   // since the lead and its workers change files and branches as it runs.
@@ -829,10 +914,12 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
   );
 
   const decide = useCallback(
-    (p: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => {
-      void guardSilent(backend.decide(p.id, allow, message, answers, opts));
+    (p: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions): Promise<void> => {
+      // Return the promise so the panel can re-enable and show the error on failure;
+      // guard still flips to the token screen on 401, which resolves here.
+      return guard(backend.decide(p.id, allow, message, answers, opts)).then(() => undefined);
     },
-    [backend, guardSilent],
+    [backend, guard],
   );
 
   // ---- restart after a pack install ----
@@ -900,11 +987,11 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
       setEndedDraft(null);
       setOpusFor(null);
       setView('session');
-      guardSilent(backend.detail(id)).then((d) => {
-        if (d) dispatch({ type: 'detail', detail: d });
+      void launchDetail(id).then(({ detail }) => {
+        if (detail) dispatch({ type: 'detail', detail });
       });
     },
-    [backend, guardSilent],
+    [launchDetail],
   );
 
   // A fork (terminal continue-as-a-copy) creates a new id: select it too, or the UI
@@ -940,11 +1027,8 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
     setReturnStay(false);
   }, [activeAgentId, detail?.id]);
 
-  useEffect(() => {
-    if (!showReturn || returnStay) return;
-    const t = window.setTimeout(() => setActiveAgentId('root'), 3000);
-    return () => window.clearTimeout(t);
-  }, [showReturn, returnStay, activeAgentId, detail?.id]);
+  // No auto-return timer: the Return banner stays until the user picks Stay or
+  // another agent, so the UI never moves them away on its own.
 
   const ended = !!selected && endedDraft?.id === selected.id;
   const running = selected && !ended ? selected.status === 'running' || selected.status === 'waiting' : false;
@@ -1041,6 +1125,11 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
           {view === 'session' && selected?.untrustedProject && (
             <p className="notice" role="note">
               {UNTRUSTED_NOTICE}
+            </p>
+          )}
+          {state.notice && (
+            <p className="notice" role="status">
+              {state.notice}
             </p>
           )}
           {!state.connected && !mock && (
@@ -1152,9 +1241,12 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
 
           {view === 'session' && selected && showReturn && !returnStay && (
             <div className="chat-return" role="status">
-              <span>✓ {returnName} finished — returning to Main</span>
+              <span>✓ {returnName} finished</span>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setActiveAgentId('root')}>
+                Return to Main
+              </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReturnStay(true)}>
-                Stay
+                Dismiss
               </button>
             </div>
           )}
@@ -1237,6 +1329,8 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
         usage={usage.report ?? undefined}
         usageLoading={usage.loading}
         onRefreshUsage={usage.refresh}
+        usageStale={usage.stale}
+        usageUpdatedAt={usage.updatedAt}
         onOpenWorkers={() => setView('workers')}
         onOpenArchive={() => setView('archive')}
       />
