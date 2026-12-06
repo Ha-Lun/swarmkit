@@ -255,7 +255,8 @@ LEAD_INTERPRETERS = {'python', 'python3', 'node', 'perl', 'ruby', 'bash', 'sh', 
 WRITE_CODE = re.compile(
     r"""open\([^)]*['"][wax]\+?b?['"]|\.write_(?:text|bytes)\(|(?:write|append)FileSync|fs\.(?:promises\.)?"""
     r"""(?:writeFile|appendFile|rm|unlink|rename|mkdir|cp)\b|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rename|"""
-    r"""replace|makedirs|mkdir|rmdir)\(|\.unlink\(|\.(?:rename|touch|mkdir)\(|\bsed\s+(?:-\w*i|--in-place)""")
+    r"""replace|makedirs|mkdir|rmdir|system|popen|exec\w*|spawn\w*)\(|subprocess|child_process|execSync|spawnSync|"""
+    r"""File\.delete|\bunlink\b|(?<![.\w])system\s*\(|\.unlink\(|\.(?:rename|touch|mkdir)\(|\bsed\s+(?:-\w*i|--in-place)""")
 HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][\w-]*)\1[^\n]*\n(.*?)(?:\n[\t ]*\2[\t ]*(?:\n|$)|\Z)", re.S)
 
 
@@ -277,14 +278,16 @@ def lead_bash_problem(cmd, cwd=None):
     artifacts = os.environ.get('SWARMKIT_ARTIFACTS_DIR', '')
     if re.fullmatch(r'/[\w./-]+', artifacts):
         cmd = re.sub(r'\$\{SWARMKIT_ARTIFACTS_DIR\}|\$SWARMKIT_ARTIFACTS_DIR\b', artifacts, cmd)
-    bodies = [m.group(3) for m in HEREDOC.finditer(cmd)]
+    bodies = {}
+    for m in HEREDOC.finditer(cmd):
+        bodies.setdefault(m.group(2), []).append(m.group(3))
     # Keep the heredoc header line (it may hold `> file`), drop the body: it is data, not shell words.
     shell = HEREDOC.sub(lambda m: m.group(0).split('\n', 1)[0] + '\n', cmd)
     lex = shlex.shlex(shell.replace('\n', ' ; '), posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     lex.commenters = ''
     tokens = list(lex)
-    segs, cur, i = [], [], 0
+    segs, cur, cur_docs, i = [], [], [], 0
     while i < len(tokens):
         t = tokens[i]
         if t and set(t) <= set('();<>|&'):
@@ -297,15 +300,23 @@ def lead_bash_problem(cmd, cwd=None):
                 i += 2
                 continue
             if '<' in t:
+                if t == '<<' and i + 1 < len(tokens):
+                    # this segment's heredoc: its body is its stdin (strip the
+                    # `<<-` dash; a delimiter never starts with one)
+                    cur_docs.append(tokens[i + 1].lstrip('-'))
                 i += 2 if t in ('<', '<<<') else 1
                 continue
-            segs.append(cur)
-            cur = []
+            segs.append((cur, cur_docs))
+            # a pipe passes the heredoc on: `cat <<EOF | python3 -` feeds python
+            cur, cur_docs = [], (list(cur_docs) if t in ('|', '|&') else [])
         else:
             cur.append(t)
         i += 1
-    segs.append(cur)
-    for words in (s for s in segs if s):
+    segs.append((cur, cur_docs))
+    # a heredoc no segment claimed (e.g. inside "$(cat <<EOF ...)") counts for every interpreter
+    claimed = {d for _, docs in segs for d in docs}
+    orphans = [b for d, bs in bodies.items() if d not in claimed for b in bs]
+    for words, docs in (s for s in segs if s[0]):
         # look through VAR=value prefixes and wrappers (env, xargs, sudo, timeout 5, ...) to the real command
         xargs = False  # its arguments come from stdin, so they cannot be checked
         while words and (re.fullmatch(r'[A-Za-z_]\w*=.*', words[0]) or os.path.basename(words[0]) in LEAD_WRAPPERS):
@@ -333,7 +344,7 @@ def lead_bash_problem(cmd, cwd=None):
                     problem = lead_bash_problem(c, cwd)
                     if problem:
                         return problem
-            elif any(WRITE_CODE.search(c) for c in code + bodies):
+            elif any(WRITE_CODE.search(c) for c in code + orphans + [b for d in docs for b in bodies.get(d, [])]):
                 return f'inline {name} code writes files'
     return None
 

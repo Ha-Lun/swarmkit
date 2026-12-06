@@ -35,12 +35,27 @@ class LeadBash(unittest.TestCase):
             "rm -f /tmp/x 2>/dev/null; mkdir -p /tmp/a 2>&1",
             "git commit -q -m \"$(cat <<'EOF'\nfix: a > b\n\nCo-Authored-By: X\nEOF\n)\"",
             "timeout 5 npm test",
+            "echo system spawn",
+            "grep -rn system src | head",
+            "python3 -c \"import platform; print(platform.system())\"",
+            "python3 -c \"import json; print(1)\" && agy-task start s - <<'EOF2'\nFix subprocess timeout\nEOF2",
         ]:
             self.assertIsNone(lead(cmd), cmd)
 
     def test_blocked(self):
         for cmd in [
+            "python3 -c \"import subprocess; subprocess.run(['rm','-rf','src'])\"",
+            "perl -e 'unlink \"src/a.js\"'",
+            "node -e \"require('child_process').execSync('rm src/a.js')\"",
+            "python3 -c \"import os; os.system('rm -rf src')\"",
+            "python3 -c \"import os; os.popen('ls').read()\"",
+            "python3 -c \"import shutil; shutil.rmtree('src')\"",
+            "ruby -e 'File.delete(\"src/a.js\")'",
+            "ruby -e 'system(\"rm src/a.js\")'",
+            "perl -e 'system(\"rm src/a.js\")'",
             "cat > src/a.js <<'EOF'\nconst x = 1;\nEOF",
+            "cat <<'EOF' | python3 -\nimport os; os.remove('x')\nEOF",
+            "python3 -c \"$(cat <<'EOF'\nimport os; os.remove('x')\nEOF\n)\"",
             "echo hi >> README.md",
             "printf 'x' &> out.txt",
             "sed -i 's/a/b/' src/a.js",

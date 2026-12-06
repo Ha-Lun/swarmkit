@@ -337,6 +337,32 @@ class HookTest(unittest.TestCase):
         with mock.patch.object(socket.socket, "getsockopt", return_value=mine):
             self.connect()
 
+    def test_connect_timeout_short_read_timeout_long(self):
+        timeouts = []
+        seen = {}
+
+        class FakeSock:
+            def settimeout(self, t):
+                timeouts.append(t)
+
+            def connect(self, path):
+                seen["path"] = path
+
+            def getsockopt(self, *a):
+                return struct.pack("3i", 0, os.geteuid(), 0)
+
+            def close(self):
+                pass
+
+        with mock.patch.object(socket, "socket", return_value=FakeSock()):
+            conn = ask.UnixHTTPConnection(self.sock, ask.TIMEOUT)
+            conn.connect()
+            conn.close()
+        # connect uses the short timeout, then reading uses the 870s window
+        self.assertEqual(timeouts[0], ask.CONNECT_TIMEOUT)
+        self.assertEqual(timeouts[-1], ask.TIMEOUT)
+        self.assertLessEqual(ask.CONNECT_TIMEOUT, 10)
+
     def test_ancestors_checked_without_peercred(self):
         env = {"XDG_CONFIG_HOME": self.tmp.name}
         with mock.patch.dict(os.environ, env), mock.patch.object(socket, "SO_PEERCRED", None, create=True):
