@@ -1743,6 +1743,30 @@ def banner(task, o, resume_id):
           f" \u00b7 base {base} \u00b7 log {log}" + (" \u00b7 resume" if resume_id else ""), file=sys.stderr)
 
 
+def is_auto_quiet(target):
+    """Agy's own startup reads inside its customization dir (hooks.json, overlay
+    agents) and the root rules files: not worker probing, so not counted toward
+    the quiet-denial limit. The directory listing itself still counts."""
+    low = target.lower()
+    base = low.rsplit("/", 1)[-1]
+    if base in ("agents.md", "gemini.md"):
+        return True
+    return "/.agents/" in low
+
+
+def count_quiet(gate_log):
+    """Deny-quiet lines minus agy's own automatic reads."""
+    n = 0
+    for x in gate_log:
+        if not x.startswith("deny-quiet "):
+            continue
+        parts = x.split(" ", 2)
+        if len(parts) == 3 and is_auto_quiet(parts[2]):
+            continue
+        n += 1
+    return n
+
+
 def run_task(task, prompt, a, repo, resume_id=None, warnings=()):
     wt, t0 = task / "worktree", time.monotonic()
     (task / "pid").write_text(str(os.getpid()))
@@ -1853,29 +1877,6 @@ def run_task(task, prompt, a, repo, resume_id=None, warnings=()):
         n = counts["denied"] if stopped[0] == "max-denied" else counts["failed"]
         warnings.append(f"stopped: {n} {'denied commands' if stopped[0] == 'max-denied' else 'failed tool calls'}"
                         f" ({CLI} was killed; its edits are kept, inspect the diff)")
-def is_auto_quiet(target):
-    """Agy's own startup reads inside its customization dir (hooks.json, overlay
-    agents) and the root rules files: not worker probing, so not counted toward
-    the quiet-denial limit. The directory listing itself still counts."""
-    low = target.lower()
-    base = low.rsplit("/", 1)[-1]
-    if base in ("agents.md", "gemini.md"):
-        return True
-    return "/.agents/" in low
-
-
-def count_quiet(gate_log):
-    """Deny-quiet lines minus agy's own automatic reads."""
-    n = 0
-    for x in gate_log:
-        if not x.startswith("deny-quiet "):
-            continue
-        parts = x.split(" ", 2)
-        if len(parts) == 3 and is_auto_quiet(parts[2]):
-            continue
-        n += 1
-    return n
-
     # It may have pointed git at a gitdir it planted: restore .git, commit nothing, let the owner look.
     blocked = []
     moved_wt = check_pin(pinned)  # the worktree path or its record changed: touch nothing in there

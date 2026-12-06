@@ -80,15 +80,15 @@ def load_agents():
     return agents
 
 
-def atomic_write(path, data, mode=None):
-    """Write DATA to PATH atomically: tmp file in the same dir, then os.replace."""
+def atomic_write(path, data, mode=0o644):
+    """Write DATA to PATH atomically: tmp file in the same dir, then os.replace.
+    mkstemp creates 0600, so set the usual mode explicitly."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".build-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
             f.write(data)
-        if mode is not None:
-            os.chmod(tmp, mode)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:
