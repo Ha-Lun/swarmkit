@@ -568,7 +568,7 @@ export function createMockBackend(): FleetBackend {
     updatedAt: base - 20_000,
     costUsd: 0.03,
     agent: 'lead-dev-hybrid',
-    model: 'gemini-4-argon',
+    model: 'gemini-4-hydrogen-high',
     nodeCount: 1,
     pendingPermissions: 0,
     resumable: false,

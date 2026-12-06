@@ -90,7 +90,7 @@ export function NewSession({ backend, guard, onClose, onStarted }: Props) {
             title="Enter to send, Shift+Enter for a new line"
           />
         </AttachDropzone>
-        <AttachmentTray items={attachments.items} onRemove={attachments.remove} />
+        <AttachmentTray items={attachments.items} files={attachments.files} onRemove={attachments.remove} onRemoveFile={attachments.removeFile} />
         <div className="prompt-attach-row">
           <AttachButton onFiles={attachments.addFiles} />
           <MicButton dictation={dictation} />
@@ -131,7 +131,7 @@ export function NewSession({ backend, guard, onClose, onStarted }: Props) {
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={(!prompt.trim() && attachments.items.length === 0) || !cwd.trim() || starting}
+            disabled={(!prompt.trim() && attachments.items.length === 0 && attachments.files.length === 0) || !cwd.trim() || starting}
           >
             {starting ? 'Starting…' : 'Start'}
           </button>

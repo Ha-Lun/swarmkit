@@ -625,7 +625,7 @@ describe('agy limits', () => {
     return { exec, agyCalls, agyOpts };
   }
 
-  it('parses both groups and windows with used % (1 -> 0, 0.75 -> 25)', async () => {
+  it('parses both groups and windows with used % (1 -> 0, 0.75 -> 25), dropping Argon', async () => {
     const { exec, agyCalls, agyOpts } = fakeBoth({ stdout: goodLimits });
     const dir = await mkdtemp(join(tmpdir(), 'usage-agy-lim-'));
     try {
@@ -638,10 +638,9 @@ describe('agy limits', () => {
         cwd: os.homedir(),
       });
       expect(report.agy.available).toBe(true);
-      expect(report.agy.limits).toHaveLength(5);
+      expect(report.agy.limits).toHaveLength(4);
       expect(report.agy.limits).toEqual(
         expect.arrayContaining([
-          { group: 'Argon', window: 'weekly', utilization: 60, resetsAt: RESET_WEEKLY },
           { group: 'Gemini', window: 'weekly', utilization: 0, resetsAt: RESET_WEEKLY },
           { group: 'Gemini', window: '5h', utilization: 25, resetsAt: RESET_5H },
           { group: 'Claude/GPT', window: 'weekly', utilization: 0, resetsAt: RESET_WEEKLY },

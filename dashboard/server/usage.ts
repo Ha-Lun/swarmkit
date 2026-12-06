@@ -793,10 +793,9 @@ function containsNotLoggedIn(s: string): boolean {
   return s.toLowerCase().includes('not logged in');
 }
 
-/** "Gemini Models" -> "Gemini", "Gemini 4 Argon" -> "Argon" (its own quota), "Claude and GPT models" -> "Claude/GPT"; unknown names pass through. */
+/** "Gemini Models" -> "Gemini", "Claude and GPT models" -> "Claude/GPT"; unknown names pass through. */
 function shortAgyGroup(name: string): string {
   const lower = name.toLowerCase();
-  if (lower.includes('argon')) return 'Argon';
   if (lower.includes('gemini')) return 'Gemini';
   if (lower.includes('claude') || lower.includes('gpt') || lower.includes('3p')) return 'Claude/GPT';
   return name;
@@ -819,6 +818,8 @@ function parseAgyLimits(stdout: string): AgyLimit[] {
   for (const g of groups) {
     if (!g || typeof g !== 'object') continue;
     const name = typeof (g as { name?: unknown }).name === 'string' ? (g as { name: string }).name : '';
+    // SwarmKit retired Argon (bench/FINDINGS.md); its separate quota is noise here.
+    if (name.toLowerCase().includes('argon')) continue;
     const group = shortAgyGroup(name);
     const buckets = (g as { buckets?: unknown }).buckets;
     if (!Array.isArray(buckets)) continue;

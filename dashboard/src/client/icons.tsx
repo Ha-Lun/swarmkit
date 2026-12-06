@@ -47,6 +47,17 @@ export function FileIcon({ size = 16, className }: IconProps) {
   );
 }
 
+/** Arrow up out of a tray, for the drop-to-attach overlay. */
+export function UploadIcon({ size = 16, className }: IconProps) {
+  return (
+    <Svg size={size} className={className}>
+      <path d="M12 15V4" />
+      <path d="M7.5 8.5L12 4l4.5 4.5" />
+      <path d="M5 19.5h14" />
+    </Svg>
+  );
+}
+
 /** Arrow into a tray, for download links. */
 export function DownloadIcon({ size = 16, className }: IconProps) {
   return (
