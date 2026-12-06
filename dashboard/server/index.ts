@@ -1060,7 +1060,8 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log('Shutting down SwarmKit…');
-    for (const s of sdk.list()) sdk.stop(s.id);
+    // stopAll also stops fork placeholders, which list() leaves out.
+    sdk.stopAll();
     claudeHook.releaseAll();
     removeClaudeHookFile(claudeHookSecret);
     void hookSocket?.close();
