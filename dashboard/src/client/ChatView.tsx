@@ -12,7 +12,7 @@ import { DownloadIcon, FileIcon, PaperclipIcon } from './icons';
 import { matchWritten, turnArtifacts } from './artifacts';
 import { PermissionPanel } from './Permission';
 import { toolSummary } from './toolSummary';
-import { WINDOW_PAGE, scrollKey, trapIndex, windowItems } from './transcriptWindow';
+import { WINDOW_PAGE, anchorScrollTop, scrollKey, trapIndex, windowItems } from './transcriptWindow';
 import { ContinuedFrom, LimitNotice } from './Fallback';
 
 interface Props {
@@ -44,6 +44,9 @@ function firstLine(s: string): string {
   const line = s.split('\n')[0].trim();
   return line.length > 80 ? line.slice(0, 80) + '…' : line;
 }
+
+/** Roots of every chat item: the reveal anchor is the first of these in the column. */
+const ITEM_SELECTOR = '.chat-user, .chat-user-block, .chat-assistant, .chat-thinking-row, .chat-tools, .handoff, .chat-perm-line, .chat-note';
 
 /** User bubble: stored-image thumbnails above the text plus a lightbox viewer. */
 function UserBubble({ item }: { item: Extract<ChatItem, { type: 'user' }> }) {
@@ -381,38 +384,48 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
   const [showPill, setShowPill] = useState(false);
   const stickRef = useRef(true);
   // Only the tail renders on long transcripts; "Show earlier" reveals one page more.
+  // App keys ChatView by session+node, so a node switch remounts and this initialises fresh.
   const [shown, setShown] = useState(WINDOW_PAGE);
-  const adjustRef = useRef<number | null>(null);
-  const nodeId = node.id;
-  useEffect(() => {
-    setShown(WINDOW_PAGE);
-  }, [nodeId]);
+  // Pending reveal anchor: while set, stick-to-bottom is suppressed and the anchor
+  // is restored to its viewport position, so a bottom message landing in the same
+  // commit cannot shift the visible content. Keyed lists preserve the anchor node.
+  const anchorRef = useRef<{ el: HTMLElement | null; top: number; scrollTop: number; height: number } | null>(null);
   const { visible, hiddenCount } = windowItems(items, shown);
   const lastKey = scrollKey(items);
 
+  // One effect for both triggers: a pending reveal wins over stick-to-bottom.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    const anchor = anchorRef.current;
+    anchorRef.current = null;
+    if (anchor) {
+      if (anchor.el && anchor.el.isConnected) {
+        const nextTop = anchor.el.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        el.scrollTop = anchorScrollTop(anchor.scrollTop, anchor.top, nextTop);
+      } else {
+        el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.height);
+      }
+      return;
+    }
     if (stickRef.current) {
       el.scrollTop = el.scrollHeight;
       setShowPill(false);
     } else {
       setShowPill(true);
     }
-  }, [lastKey]);
-
-  // After revealing earlier items, keep the visible content in place.
-  useLayoutEffect(() => {
-    const el = scrollRef.current;
-    if (el && adjustRef.current != null) {
-      el.scrollTop += el.scrollHeight - adjustRef.current;
-      adjustRef.current = null;
-    }
-  }, [shown]);
+  }, [lastKey, shown]);
 
   const showEarlier = () => {
     const el = scrollRef.current;
-    if (el) adjustRef.current = el.scrollHeight;
+    if (el) {
+      // Anchor on the first visible item: prepended items grow above it, while a
+      // bottom message in the same commit grows below it and must not move it.
+      const first = el.querySelector(ITEM_SELECTOR) as HTMLElement | null;
+      anchorRef.current = first
+        ? { el: first, top: first.getBoundingClientRect().top - el.getBoundingClientRect().top, scrollTop: el.scrollTop, height: el.scrollHeight }
+        : { el: null, top: 0, scrollTop: el.scrollTop, height: el.scrollHeight };
+    }
     setShown((s) => s + WINDOW_PAGE);
   };
 

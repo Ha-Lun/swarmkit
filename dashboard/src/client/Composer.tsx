@@ -194,12 +194,13 @@ export function Composer({ session, git, onSend, onInterrupt, onStop, loadComman
   });
   const draftRef = useRef(text);
   draftRef.current = text;
+  const timerRef = useRef<number | undefined>(undefined);
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    timerRef.current = window.setTimeout(() => {
       const store = draftStore();
       if (store) saveDraft(store, session.id, text);
     }, 300);
-    return () => window.clearTimeout(timer);
+    return () => window.clearTimeout(timerRef.current);
   }, [text, session.id]);
   useEffect(
     () => () => {
@@ -249,6 +250,10 @@ export function Composer({ session, git, onSend, onInterrupt, onStop, loadComman
     void run(() => onSend(t, images, files), () => {
       secretGuard.reset();
       setText('');
+      // Clear synchronously: a pending debounce must not fire after this, and an
+      // unmount before re-render must flush '' rather than the sent text.
+      draftRef.current = '';
+      window.clearTimeout(timerRef.current);
       const store = draftStore();
       if (store) saveDraft(store, session.id, '');
       attachments.clear();

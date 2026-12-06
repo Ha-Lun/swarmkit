@@ -18,13 +18,13 @@ function lastWeight(item: ChatItem): number {
     case 'user':
     case 'assistant':
     case 'note':
-      return item.text.length;
+      return item.text?.length ?? 0;
     case 'thinking':
-      return item.text.length + item.summary.length;
+      return (item.text?.length ?? 0) + (item.summary?.length ?? 0);
     case 'tools':
       return item.events.reduce((n, e) => n + (e.summary?.length ?? 0) + (e.detail?.length ?? 0), item.events.length);
     case 'handoff':
-      return item.childId.length;
+      return item.childId?.length ?? 0;
     case 'permission':
       return (item.event.summary?.length ?? 0) + (item.event.detail?.length ?? 0);
   }
@@ -38,6 +38,15 @@ export function scrollKey(items: ChatItem[]): string {
   if (items.length === 0) return 'empty';
   const last = items[items.length - 1];
   return `${items.length}:${last.id}:${lastWeight(last)}`;
+}
+
+/**
+ * scrollTop that keeps an anchored item fixed on screen: shift by how far the
+ * anchor's scroller-relative top moved after layout. Bottom appends in the
+ * same commit move nothing above the anchor, so they add nothing.
+ */
+export function anchorScrollTop(prevScrollTop: number, prevTop: number, nextTop: number): number {
+  return prevScrollTop + (nextTop - prevTop);
 }
 
 /**

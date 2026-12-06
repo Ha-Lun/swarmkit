@@ -1,7 +1,7 @@
 // Tests for transcript windowing, the stick-to-bottom key, and the lightbox Tab trap.
 import { describe, expect, it } from 'vitest';
 import type { ChatItem } from '../src/client/chat.ts';
-import { WINDOW_PAGE, scrollKey, trapIndex, windowItems } from '../src/client/transcriptWindow.ts';
+import { WINDOW_PAGE, anchorScrollTop, scrollKey, trapIndex, windowItems } from '../src/client/transcriptWindow.ts';
 
 function assistant(id: string, text: string): ChatItem {
   return { type: 'assistant', id, ts: 1, text };
@@ -61,6 +61,32 @@ describe('scrollKey', () => {
   });
   it('is stable for the same content', () => {
     expect(scrollKey([assistant('a', 'one')])).toBe(scrollKey([assistant('a', 'one')]));
+  });
+});
+
+describe('scrollKey with missing text', () => {
+  it('tolerates undefined text on note/user/assistant', () => {
+    const note = { type: 'note', id: 'n', ts: 1, text: undefined } as unknown as ChatItem;
+    expect(() => scrollKey([note])).not.toThrow();
+    expect(scrollKey([note])).toBe('1:n:0');
+  });
+  it('tolerates undefined thinking text/summary and handoff childId', () => {
+    const thinking = { type: 'thinking', id: 't', ts: 1, text: undefined, summary: undefined } as unknown as ChatItem;
+    expect(scrollKey([thinking])).toBe('1:t:0');
+    const handoff = { type: 'handoff', id: 'h', ts: 1, childId: undefined } as unknown as ChatItem;
+    expect(scrollKey([handoff])).toBe('1:h:0');
+  });
+});
+
+describe('anchorScrollTop', () => {
+  it('holds the anchor still when content above grows', () => {
+    expect(anchorScrollTop(100, 200, 500)).toBe(400);
+  });
+  it('is a no-op when nothing moved', () => {
+    expect(anchorScrollTop(100, 200, 200)).toBe(100);
+  });
+  it('follows the anchor up when content above shrinks', () => {
+    expect(anchorScrollTop(400, 500, 200)).toBe(100);
   });
 });
 
