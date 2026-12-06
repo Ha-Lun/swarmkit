@@ -1,7 +1,8 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentNode, AgentNodeHead, ImageAttachment, ServerEvent } from '../src/shared/types';
 import type { SessionTree, TreeInit } from '../server/model/reducer';
@@ -515,8 +516,28 @@ describe('SdkSessions', () => {
       const base = mkdtempSync(path.join(homedir(), 'fleet-live-resume-test-'));
       const sessionsDir = path.join(base, 'sessions');
       mkdirSync(sessionsDir);
+      let claudeProc: ChildProcess | undefined;
+      let claudePid = 0;
 
-      afterAll(() => rmSync(base, { recursive: true, force: true }));
+      beforeAll(async () => {
+        const proc = spawn(
+          process.execPath,
+          ['-e', 'console.log("ready"); setInterval(() => {}, 60_000);', '/claude'],
+          { stdio: ['ignore', 'pipe', 'ignore'] },
+        );
+        await new Promise<void>((resolve, reject) => {
+          proc.stdout!.once('data', () => resolve());
+          proc.once('error', reject);
+          proc.once('exit', (code) => reject(new Error(`helper exited ${code}`)));
+        });
+        claudeProc = proc;
+        claudePid = proc.pid!;
+      });
+
+      afterAll(() => {
+        claudeProc?.kill('SIGKILL');
+        rmSync(base, { recursive: true, force: true });
+      });
 
       /** Points liveHolder at the temp sessions dir for the duration of fn. */
       const withConfigDir = async (fn: () => Promise<void>): Promise<void> => {
@@ -532,9 +553,9 @@ describe('SdkSessions', () => {
 
       const writeHolder = (sessionId: string, entrypoint: string): void =>
         writeFileSync(
-          path.join(sessionsDir, `${process.pid}.json`),
+          path.join(sessionsDir, `${claudePid}.json`),
           JSON.stringify({
-            pid: process.pid, // alive, so the default probe reports it as a holder
+            pid: claudePid, // live claude-like process, so the default probe reports it as a holder
             sessionId,
             cwd: homeDir,
             kind: 'interactive',
@@ -554,9 +575,9 @@ describe('SdkSessions', () => {
             expect(err).toBeInstanceOf(SessionError);
             expect((err as SessionError).status).toBe(409);
             expect((err as SessionError).message)
-              .toBe(`This session is open in another Claude Code process (pid ${process.pid}). Exit it there first, or continue it there.`);
+              .toBe(`This session is open in another Claude Code process (pid ${claudePid}). Exit it there first, or continue it there.`);
           }
-          rmSync(path.join(sessionsDir, `${process.pid}.json`));
+          rmSync(path.join(sessionsDir, `${claudePid}.json`));
         });
       });
 
@@ -582,7 +603,7 @@ describe('SdkSessions', () => {
             expect(sdk.get(id)?.status).toBe('done');
           });
           expect(optionsSeen.at(-1)?.resume).toBe(id);
-          rmSync(path.join(sessionsDir, `${process.pid}.json`));
+          rmSync(path.join(sessionsDir, `${claudePid}.json`));
         });
       });
     });

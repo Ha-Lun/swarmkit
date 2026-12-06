@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { RemoteControl } from '../src/shared/types.ts';
+import { defaultIsAlive } from './livesessions.ts';
 
 const run = promisify(execFile);
 
@@ -64,10 +65,10 @@ async function paneSessions(dir: string): Promise<Map<string, string>> {
       .filter((f) => f.endsWith('.json'))
       .map(async (f) => {
         try {
-          const s = JSON.parse(await readFile(path.join(dir, f), 'utf8')) as { pid?: number; tmux?: string; sessionId?: string };
+          const s = JSON.parse(await readFile(path.join(dir, f), 'utf8')) as { pid?: unknown; tmux?: string; sessionId?: string };
           const pane = /%\d+$/.exec(s.tmux ?? '')?.[0];
           if (!pane || !s.sessionId || !/^[0-9a-f-]{36}$/.test(s.sessionId)) return;
-          if (s.pid) process.kill(s.pid, 0); // throws for a stale file
+          if (typeof s.pid !== 'number' || !defaultIsAlive(s.pid)) return;
           ids.set(pane, s.sessionId);
         } catch {
           // unreadable, half-written or stale

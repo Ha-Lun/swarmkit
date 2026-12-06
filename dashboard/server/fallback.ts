@@ -7,6 +7,7 @@ import type {
   LimitReached,
   Runtime,
   RuntimesResponse,
+  Status,
   UsageReport,
 } from '../src/shared/types.ts';
 
@@ -154,6 +155,7 @@ export function buildHandoff(session: HandoffSession, info: LimitInfo): string {
 /** Minimal SDK surface the limit handler needs (the real SdkSessions satisfies it). */
 export interface LimitSdk {
   get(id: string): (HandoffSession & {
+    status?: Status;
     fallbackOf?: { sessionId: string; title: string };
     limitReached?: LimitReached;
   }) | undefined;
@@ -190,7 +192,9 @@ export function createLimitHandler(deps: LimitHandlerDeps): (
   sessionId: string,
   info: LimitInfo,
 ) => Promise<void> {
+  const inFlight = new Set<string>();
   return async (sessionId: string, info: LimitInfo): Promise<void> => {
+    if (inFlight.has(sessionId)) return;
     const src = deps.sdk.get(sessionId);
     if (!src || src.fallbackOf) return;
     if (process.env.SWARMKIT_FALLBACK === 'off') {
@@ -198,38 +202,56 @@ export function createLimitHandler(deps: LimitHandlerDeps): (
       deps.notifyLimit({ oldId: sessionId, title: src.title, resetsAt: info.resetsAt, fallback: null });
       return;
     }
-    let lane: FallbackLane | null = null;
+    inFlight.add(sessionId);
     try {
-      lane = pickLane(await deps.getLaneLimits(), deps.runtimesStatus());
-    } catch {
-      lane = null;
+      let lane: FallbackLane | null = null;
+      try {
+        lane = pickLane(await deps.getLaneLimits(), deps.runtimesStatus());
+      } catch {
+        lane = null;
+      }
+      const current = deps.sdk.get(sessionId);
+      if (!current || current.fallbackOf) return;
+      const status = current.status ?? current.nodes.find(n => n.id === 'root')?.status;
+      if (status !== 'error') return;
+      if (current.limitReached?.fallback) return;
+      if (src.limitReached && !current.limitReached) return;
+      if (!lane) {
+        deps.sdk.resolveLimit(sessionId, null);
+        deps.notifyLimit({ oldId: sessionId, title: current.title, resetsAt: info.resetsAt, fallback: null });
+        return;
+      }
+      const permissionMode = deps.sdk.permissionModeOf?.(sessionId);
+      // The handoff quotes the old session's text; a secret the agent printed must not become a new prompt.
+      const prompt = redactAll(
+        buildHandoff(
+          { id: current.id, title: current.title, cwd: current.cwd, nodes: current.nodes, ...(permissionMode ? { permissionMode } : {}) },
+          info,
+        ),
+      );
+      let newId: string;
+      try {
+        newId = deps.sdk.start({
+          prompt,
+          cwd: current.cwd,
+          runtime: lane,
+          title: current.title,
+          fallbackOf: { sessionId, title: current.title },
+        });
+      } catch {
+        deps.sdk.resolveLimit(sessionId, null);
+        deps.notifyLimit({ oldId: sessionId, title: current.title, resetsAt: info.resetsAt, fallback: null });
+        return;
+      }
+      deps.sdk.resolveLimit(sessionId, { sessionId: newId, runtime: lane });
+      deps.notifyLimit({
+        oldId: sessionId,
+        title: current.title,
+        resetsAt: info.resetsAt,
+        fallback: { sessionId: newId, runtime: lane },
+      });
+    } finally {
+      inFlight.delete(sessionId);
     }
-    if (!lane) {
-      deps.sdk.resolveLimit(sessionId, null);
-      deps.notifyLimit({ oldId: sessionId, title: src.title, resetsAt: info.resetsAt, fallback: null });
-      return;
-    }
-    const permissionMode = deps.sdk.permissionModeOf?.(sessionId);
-    // The handoff quotes the old session's text; a secret the agent printed must not become a new prompt.
-    const prompt = redactAll(
-      buildHandoff(
-        { id: src.id, title: src.title, cwd: src.cwd, nodes: src.nodes, ...(permissionMode ? { permissionMode } : {}) },
-        info,
-      ),
-    );
-    const newId = deps.sdk.start({
-      prompt,
-      cwd: src.cwd,
-      runtime: lane,
-      title: src.title,
-      fallbackOf: { sessionId, title: src.title },
-    });
-    deps.sdk.resolveLimit(sessionId, { sessionId: newId, runtime: lane });
-    deps.notifyLimit({
-      oldId: sessionId,
-      title: src.title,
-      resetsAt: info.resetsAt,
-      fallback: { sessionId: newId, runtime: lane },
-    });
   };
 }

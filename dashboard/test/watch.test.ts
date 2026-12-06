@@ -1,6 +1,8 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { appendFile, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { TranscriptWatcher } from '../server/watch/transcripts.ts';
 import type { ServerEvent } from '../src/shared/types.ts';
 
@@ -351,9 +353,31 @@ describe('TranscriptWatcher: terminal status from the live-session registry', ()
     return (w as unknown as { live: TreePeek }).live;
   }
 
+  let claudeProc: ChildProcess | undefined;
+  let claudePid = 0;
+
+  beforeAll(async () => {
+    const proc = spawn(
+      process.execPath,
+      ['-e', 'console.log("ready"); setInterval(() => {}, 60_000);', '/claude'],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    await new Promise<void>((resolve, reject) => {
+      proc.stdout!.once('data', () => resolve());
+      proc.once('error', reject);
+      proc.once('exit', (code) => reject(new Error(`helper exited ${code}`)));
+    });
+    claudeProc = proc;
+    claudePid = proc.pid!;
+  });
+
+  afterAll(() => {
+    claudeProc?.kill('SIGKILL');
+  });
+
   const holderRecord = (sessionId: string, status: string): string =>
     JSON.stringify({
-      pid: process.pid, // this process is alive, so the default probe reports it
+      pid: claudePid, // live claude-like process, so the default probe reports it
       sessionId,
       cwd: '/repo/holder',
       kind: 'interactive',
@@ -781,6 +805,139 @@ describe('TranscriptWatcher retention', () => {
       }
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('TranscriptWatcher concurrency and cwd cap', () => {
+  it('serializes parseFull/refreshLive per session id across scanNow(), get() and writtenPaths()', async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'fleet-watch-conc-'));
+    const projects = join(temp, 'projects');
+    const dir = join(projects, 'p');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'conc.jsonl'), `${userLine}\n${baseAssistant}\n`);
+    const w = new TranscriptWatcher({ root: projects, emit: () => {}, skip: () => false });
+    type Priv = {
+      parseFull: (file: string, id: string) => Promise<unknown>;
+      refreshLive: (live: unknown) => Promise<unknown>;
+    };
+    const priv = w as unknown as Priv;
+    const origParse = priv.parseFull.bind(w);
+    const origRefresh = priv.refreshLive.bind(w);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let parseCalls = 0;
+    vi.spyOn(priv, 'parseFull').mockImplementation(async (file, id) => {
+      parseCalls++;
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 20));
+      try {
+        return await origParse(file, id);
+      } finally {
+        inFlight--;
+      }
+    });
+    vi.spyOn(priv, 'refreshLive').mockImplementation(async (live) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 20));
+      try {
+        return await origRefresh(live);
+      } finally {
+        inFlight--;
+      }
+    });
+    try {
+      const [, detail, paths] = await Promise.all([w.scanNow(), w.get('conc'), w.writtenPaths('conc')]);
+      expect(detail?.id).toBe('conc');
+      expect(paths).toEqual([]);
+      expect(parseCalls).toBe(1);
+      expect(maxInFlight).toBe(1);
+    } finally {
+      w.stop();
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('re-checks skipFn after awaits in get() before storing or emitting', async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'fleet-watch-skip-await-'));
+    const projects = join(temp, 'projects');
+    const dir = join(projects, 'p');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'adopt1.jsonl'), `${userLine}\n${baseAssistant}\n`);
+    await writeFile(join(dir, 'adopt2.jsonl'), `${userLine}\n${baseAssistant}\n`);
+    const skipped = new Set<string>();
+    const events: ServerEvent[] = [];
+    const w = new TranscriptWatcher({ root: projects, emit: (e) => events.push(e), skip: (id) => skipped.has(id) });
+    try {
+      // Case 1: skipFn becomes true during refreshHolders().
+      const priv = w as unknown as {
+        refreshHolders: () => Promise<void>;
+        parseFull: (file: string, id: string) => Promise<unknown>;
+      };
+      const origRefreshHolders = priv.refreshHolders.bind(w);
+      vi.spyOn(priv, 'refreshHolders').mockImplementationOnce(async () => {
+        await origRefreshHolders();
+        skipped.add('adopt1');
+      });
+      expect(await w.get('adopt1')).toBeUndefined();
+      expect(liveOf(w).has('adopt1')).toBe(false);
+      expect(events.some((e) => e.type === 'session.upsert' && e.session.id === 'adopt1')).toBe(false);
+
+      // Case 2: skipFn becomes true during parseFull().
+      const origParse = priv.parseFull.bind(w);
+      vi.spyOn(priv, 'parseFull').mockImplementationOnce(async (file, id) => {
+        const res = await origParse(file, id);
+        skipped.add('adopt2');
+        return res;
+      });
+      expect(await w.get('adopt2')).toBeUndefined();
+      expect(liveOf(w).has('adopt2')).toBe(false);
+      expect(events.some((e) => e.type === 'session.upsert' && e.session.id === 'adopt2')).toBe(false);
+    } finally {
+      w.stop();
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('caps cwds at 500 retaining the most recent entries', async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'fleet-watch-cwds-cap-'));
+    const projects = join(temp, 'projects');
+    const dir = join(projects, 'p');
+    await mkdir(dir, { recursive: true });
+    const w = new TranscriptWatcher({ root: projects, emit: () => {}, skip: () => false });
+    const writeBatch = async (prefix: string, count: number, baseMs: number) => {
+      for (let i = 0; i < count; i++) {
+        const file = join(dir, `${prefix}${i}.jsonl`);
+        const line = JSON.stringify({
+          type: 'user',
+          uuid: `u-${prefix}-${i}`,
+          timestamp: T1,
+          cwd: `/repo/${prefix}-${i}`,
+          message: { role: 'user', content: `Session ${prefix} ${i}` },
+        });
+        await writeFile(file, `${line}\n`);
+        const mtime = (baseMs - i * 100) / 1000;
+        await utimes(file, mtime, mtime);
+      }
+    };
+    try {
+      const now = Date.now();
+      await writeBatch('a', 260, now - 100_000);
+      w.list();
+      expect(w.recentCwds()).toHaveLength(260);
+      await rm(dir, { recursive: true, force: true });
+      await mkdir(dir, { recursive: true });
+      await writeBatch('b', 260, now);
+      await w.scanNow();
+      const cwds = w.recentCwds();
+      expect(cwds).toHaveLength(500);
+      expect(cwds[0]).toBe('/repo/b-0');
+      expect(cwds).not.toContain('/repo/a-259');
+    } finally {
+      w.stop();
+      await rm(temp, { recursive: true, force: true });
     }
   });
 });
