@@ -12,6 +12,7 @@ import { DownloadIcon, FileIcon, PaperclipIcon } from './icons';
 import { matchWritten, turnArtifacts } from './artifacts';
 import { PermissionPanel } from './Permission';
 import { toolSummary } from './toolSummary';
+import { WINDOW_PAGE, scrollKey, trapIndex, windowItems } from './transcriptWindow';
 import { ContinuedFrom, LimitNotice } from './Fallback';
 
 interface Props {
@@ -51,6 +52,7 @@ function UserBubble({ item }: { item: Extract<ChatItem, { type: 'user' }> }) {
   const [open, setOpen] = useState<number | null>(null);
   const thumbRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
   const returnTo = useRef<number | null>(null);
 
   useEffect(() => {
@@ -61,6 +63,22 @@ function UserBubble({ item }: { item: Extract<ChatItem, { type: 'user' }> }) {
         e.stopPropagation();
         returnTo.current = open;
         setOpen(null);
+        return;
+      }
+      if (e.key === 'Tab') {
+        // Keep Tab inside the viewer while it is open.
+        const root = innerRef.current;
+        if (!root) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const focusables = Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => !el.hasAttribute('disabled'));
+        if (focusables.length === 0) return;
+        const next = trapIndex(focusables.indexOf(document.activeElement as HTMLElement), focusables.length, e.shiftKey);
+        focusables[next]?.focus();
       }
     };
     document.addEventListener('keydown', onKey, true);
@@ -131,6 +149,7 @@ function UserBubble({ item }: { item: Extract<ChatItem, { type: 'user' }> }) {
         <div className="lightbox" onClick={() => close(open)}>
           <div
             className="lightbox-inner"
+            ref={innerRef}
             role="dialog"
             aria-modal="true"
             aria-label={`Image ${open + 1} of ${images.length}`}
@@ -361,7 +380,15 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showPill, setShowPill] = useState(false);
   const stickRef = useRef(true);
-  const lastKey = items.length > 0 ? `${items.length}:${items[items.length - 1].id}` : 'empty';
+  // Only the tail renders on long transcripts; "Show earlier" reveals one page more.
+  const [shown, setShown] = useState(WINDOW_PAGE);
+  const adjustRef = useRef<number | null>(null);
+  const nodeId = node.id;
+  useEffect(() => {
+    setShown(WINDOW_PAGE);
+  }, [nodeId]);
+  const { visible, hiddenCount } = windowItems(items, shown);
+  const lastKey = scrollKey(items);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -373,6 +400,21 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
       setShowPill(true);
     }
   }, [lastKey]);
+
+  // After revealing earlier items, keep the visible content in place.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && adjustRef.current != null) {
+      el.scrollTop += el.scrollHeight - adjustRef.current;
+      adjustRef.current = null;
+    }
+  }, [shown]);
+
+  const showEarlier = () => {
+    const el = scrollRef.current;
+    if (el) adjustRef.current = el.scrollHeight;
+    setShown((s) => s + WINDOW_PAGE);
+  };
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -394,12 +436,17 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
 
   return (
     <div className="chat-wrap">
-      <div className="chat" role="log" aria-live="polite" ref={scrollRef} onScroll={onScroll}>
+      <div className="chat" role="log" aria-live="off" ref={scrollRef} onScroll={onScroll}>
         <div className="chat-col" style={{ '--lane': orbColor(node, task) } as CSSProperties}>
           {fallbackOf && node.kind === 'main' && onSelectSession && (
             <ContinuedFrom from={fallbackOf} onSelectSession={onSelectSession} />
           )}
-          {trimmed && <p className="chat-trimmed">Earlier activity trimmed</p>}
+          {hiddenCount > 0 && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={showEarlier}>
+              Show earlier ({hiddenCount} hidden)
+            </button>
+          )}
+          {trimmed && hiddenCount === 0 && <p className="chat-trimmed">Earlier activity trimmed</p>}
           {node.prompt && node.kind !== 'main' && (
             <details className="chat-given">
               <summary>What it was given</summary>
@@ -411,7 +458,7 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
               )}
             </details>
           )}
-          {items.map((item) => {
+          {visible.map((item) => {
             if (item.type === 'user') {
               const showTriage = node.kind === 'main' && triage && item.id === firstUserId;
               return (

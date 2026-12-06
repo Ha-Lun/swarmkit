@@ -1,0 +1,82 @@
+// Tests for transcript windowing, the stick-to-bottom key, and the lightbox Tab trap.
+import { describe, expect, it } from 'vitest';
+import type { ChatItem } from '../src/client/chat.ts';
+import { WINDOW_PAGE, scrollKey, trapIndex, windowItems } from '../src/client/transcriptWindow.ts';
+
+function assistant(id: string, text: string): ChatItem {
+  return { type: 'assistant', id, ts: 1, text };
+}
+
+describe('windowItems', () => {
+  it('shows everything when under the limit', () => {
+    const items = [assistant('a', 'one'), assistant('b', 'two')];
+    const { visible, hiddenCount } = windowItems(items, 300);
+    expect(visible).toEqual(items);
+    expect(hiddenCount).toBe(0);
+  });
+  it('shows only the last N with the hidden count', () => {
+    const items = Array.from({ length: 5 }, (_, i) => assistant(`id-${i}`, `t${i}`));
+    const { visible, hiddenCount } = windowItems(items, 3);
+    expect(visible.map((v) => v.id)).toEqual(['id-2', 'id-3', 'id-4']);
+    expect(hiddenCount).toBe(2);
+  });
+  it('revealing more keeps the tail anchored', () => {
+    const items = Array.from({ length: 650 }, (_, i) => assistant(`id-${i}`, `t${i}`));
+    const first = windowItems(items, WINDOW_PAGE);
+    expect(first.visible.length).toBe(300);
+    expect(first.hiddenCount).toBe(350);
+    const second = windowItems(items, WINDOW_PAGE * 2);
+    expect(second.visible.length).toBe(600);
+    expect(second.hiddenCount).toBe(50);
+    expect(second.visible.slice(-300).map((v) => v.id)).toEqual(first.visible.map((v) => v.id));
+  });
+});
+
+describe('scrollKey', () => {
+  it('is empty with no items', () => {
+    expect(scrollKey([])).toBe('empty');
+  });
+  it('changes when a new item arrives', () => {
+    const a = [assistant('a', 'one')];
+    const b = [...a, assistant('b', 'two')];
+    expect(scrollKey(a)).not.toBe(scrollKey(b));
+  });
+  it('changes when the last streaming block grows in place', () => {
+    expect(scrollKey([assistant('a', 'one')])).not.toBe(scrollKey([assistant('a', 'one more')]));
+  });
+  it('changes when the last tools group gains status', () => {
+    const base: ChatItem = { type: 'tools', id: 't', ts: 1, events: [], counts: [] };
+    const one: ChatItem = {
+      ...base,
+      events: [{ id: 'e1', ts: 1, kind: 'tool_use', tool: 'Read', summary: 'read a' }],
+    };
+    const two: ChatItem = {
+      ...base,
+      events: [
+        { id: 'e1', ts: 1, kind: 'tool_use', tool: 'Read', summary: 'read a' },
+        { id: 'e2', ts: 2, kind: 'tool_result', tool: 'Read', summary: 'ok' },
+      ],
+    };
+    expect(scrollKey([one])).not.toBe(scrollKey([two]));
+  });
+  it('is stable for the same content', () => {
+    expect(scrollKey([assistant('a', 'one')])).toBe(scrollKey([assistant('a', 'one')]));
+  });
+});
+
+describe('trapIndex', () => {
+  it('keeps focus on a lone button', () => {
+    expect(trapIndex(0, 1, false)).toBe(0);
+    expect(trapIndex(0, 1, true)).toBe(0);
+  });
+  it('wraps forward and back', () => {
+    expect(trapIndex(2, 3, false)).toBe(0);
+    expect(trapIndex(0, 3, true)).toBe(2);
+    expect(trapIndex(1, 3, false)).toBe(2);
+    expect(trapIndex(1, 3, true)).toBe(0);
+  });
+  it('enters from outside at the right end', () => {
+    expect(trapIndex(-1, 3, false)).toBe(0);
+    expect(trapIndex(-1, 3, true)).toBe(2);
+  });
+});
