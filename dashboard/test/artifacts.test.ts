@@ -266,6 +266,35 @@ describe('writtenArtifacts and resolveWritten', () => {
     expect(await resolveWritten(cwd, ['link.txt'], link)).toBeUndefined();
   });
 
+  it('skips a symlink pointing at another file in the same cwd', async () => {
+    const cwd = mkdtempSync(path.join(scratch, 'worklink-'));
+    const target = path.join(cwd, 'target.txt');
+    writeFileSync(target, 'content');
+    const link = path.join(cwd, 'link.txt');
+    symlinkSync(target, link);
+    // Only the link is recorded: the old lstat-after-realpath check saw the
+    // dereferenced target and listed it; the lstat-before-realpath check skips it.
+    expect(await writtenArtifacts('s1', cwd, ['link.txt'])).toEqual([]);
+    // The plain file itself still lists.
+    expect((await writtenArtifacts('s1', cwd, ['target.txt', 'link.txt'])).map(w => w.rel)).toEqual(['target.txt']);
+  });
+
+  it('refuses symlinks in resolveWritten: a recorded link and a requested link', async () => {
+    const cwd = mkdtempSync(path.join(scratch, 'worklink2-'));
+    const target = path.join(cwd, 'target.txt');
+    writeFileSync(target, 'content');
+    const link = path.join(cwd, 'link.txt');
+    symlinkSync(target, link);
+    // The recorded entry is a symlink pointing at target.txt: serve neither the
+    // target through it nor the link path itself.
+    expect(await resolveWritten(cwd, ['link.txt'], target)).toBeUndefined();
+    expect(await resolveWritten(cwd, ['link.txt'], link)).toBeUndefined();
+    // The plain file still serves.
+    const opened = await resolveWritten(cwd, ['target.txt'], target);
+    expect(opened?.size).toBe(7);
+    await opened!.handle.close();
+  });
+
   it('resolveWritten opens only recorded entries, absolute and inside', async () => {
     const cwd = mkdtempSync(path.join(scratch, 'work3-'));
     const a = path.join(cwd, 'a.txt');

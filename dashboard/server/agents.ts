@@ -12,6 +12,9 @@ async function validCwd(cwd: string | undefined): Promise<string | null> {
   return 'dir' in resolved ? resolved.dir : null;
 }
 
+/** Agent definition files larger than this are skipped, never read wholly into memory. */
+export const MAX_AGENT_FILE_BYTES = 64 * 1024;
+
 async function readAgentDir(dir: string, scope: AgentInfo['scope']): Promise<AgentInfo[]> {
   let entries: string[];
   try {
@@ -27,7 +30,9 @@ async function readAgentDir(dir: string, scope: AgentInfo['scope']): Promise<Age
       // stat follows symlinks, so symlinked agent files are listed.
       const st = await fsp.stat(file);
       if (!st.isFile()) continue;
+      if (st.size > MAX_AGENT_FILE_BYTES) continue;
       const content = await fsp.readFile(file, 'utf8');
+      if (Buffer.byteLength(content, 'utf8') > MAX_AGENT_FILE_BYTES) continue;
       out.push(parseAgentFile(content, entry, scope));
     } catch {
       // Unreadable file: skip it.

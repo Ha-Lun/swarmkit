@@ -1,5 +1,5 @@
 // Push store persistence/eviction and push notifier event-to-notification rules.
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -198,19 +198,66 @@ describe('createPushStore', () => {
     expect(generate2).not.toHaveBeenCalled();
   });
 
-  it('treats missing or corrupt storage as empty and logs corrupt once', async () => {
+  it('missing storage reads as empty; corrupt storage throws and is never overwritten', async () => {
     const file = path.join(tmpDir, 'missing.json');
     const missingStore = createPushStore(file, () => TEST_KEYS);
     expect(await missingStore.list()).toEqual([]);
 
     const corruptFile = path.join(tmpDir, 'corrupt.json');
     await writeFile(corruptFile, 'not valid json{{{');
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const corruptStore = createPushStore(corruptFile, () => TEST_KEYS);
 
-    expect(await corruptStore.list()).toEqual([]);
-    expect(await corruptStore.list()).toEqual([]);
-    expect(warn).toHaveBeenCalledTimes(1);
+    await expect(corruptStore.list()).rejects.toThrow();
+    await expect(corruptStore.keys()).rejects.toThrow();
+    // A failed load is never cached as empty nor overwritten with a new keypair.
+    expect(await readFile(corruptFile, 'utf8')).toBe('not valid json{{{');
+    await expect(corruptStore.list()).rejects.toThrow();
+    expect(await readFile(corruptFile, 'utf8')).toBe('not valid json{{{');
+  });
+
+  it('a non-ENOENT read error throws instead of resetting the store', async () => {
+    // A directory at the file path fails to open with EISDIR, not ENOENT.
+    const dirAsFile = path.join(tmpDir, 'is-a-dir');
+    await mkdir(dirAsFile, { recursive: true });
+    const store = createPushStore(dirAsFile, () => TEST_KEYS);
+    await expect(store.list()).rejects.toThrow();
+  });
+
+  it('rejects a symlinked store file and an oversized one', async () => {
+    const realFile = path.join(tmpDir, 'real.json');
+    await writeFile(realFile, JSON.stringify({ subscriptions: [] }));
+    const linkFile = path.join(tmpDir, 'link.json');
+    await symlink(realFile, linkFile);
+    await expect(createPushStore(linkFile, () => TEST_KEYS).list()).rejects.toThrow();
+
+    const bigFile = path.join(tmpDir, 'big.json');
+    await writeFile(bigFile, Buffer.alloc(1024 * 1024 + 1, 'x'));
+    await expect(createPushStore(bigFile, () => TEST_KEYS).list()).rejects.toThrow();
+  });
+
+  it('tightens a pre-existing loose config dir to 0700 on write', async () => {
+    const { chmod } = await import('node:fs/promises');
+    await chmod(tmpDir, 0o755);
+    const file = path.join(tmpDir, 'swarmkit-loose', 'push.json');
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o755 });
+    await chmod(path.dirname(file), 0o755);
+    const store = createPushStore(file, () => TEST_KEYS);
+    await store.upsert(makeSub('https://push.example/1', { createdAt: 5_000 }));
+    expect((await stat(path.dirname(file))).mode & 0o777).toBe(0o700);
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+  });
+
+  it('leaves no tmp file behind when the rename fails', async () => {
+    const file = path.join(tmpDir, 'rename-fail.json');
+    await writeFile(file, JSON.stringify({ subscriptions: [] }));
+    const store = createPushStore(file, () => TEST_KEYS);
+    // Warm the cache, then swap the file for a directory so rename(tmp, file) fails.
+    expect(await store.list()).toEqual([]);
+    await rm(file);
+    await mkdir(file, { recursive: true });
+    await expect(store.upsert(makeSub('https://push.example/1', { createdAt: 5_000 }))).rejects.toThrow();
+    const leftovers = (await readdir(tmpDir)).filter(f => f.endsWith('.tmp'));
+    expect(leftovers).toEqual([]);
   });
 
   it('upserts by endpoint preserving createdAt, removes, and persists across instances', async () => {
@@ -679,6 +726,25 @@ describe('createPushNotifier', () => {
 
     expect(await notifier.sendTest('https://push.example/gone')).toBe('gone');
     expect(await store.get('https://push.example/gone')).toBeUndefined();
+  });
+
+  it('sendTest returns error instead of throwing when the store read fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const broken: PushStore = {
+      ...makeFakeStore(),
+      get: async () => {
+        throw new Error('corrupt store');
+      },
+    };
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store: broken,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+    });
+    await expect(notifier.sendTest('https://push.example/1')).resolves.toBe('error');
+    expect(rec.calls).toHaveLength(0);
+    expect(warn).toHaveBeenCalled();
   });
   it('review fixes: recent first sight, finished cooldown, unfinished then ok, resume re-end, muted kinds skip the rate limit', async () => {
     let clock = 1_000_000;

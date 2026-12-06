@@ -18,9 +18,16 @@ const git = (cwd: string, ...args: string[]) =>
 
 /** One entry per cwd; the promise is shared by concurrent callers and never rejects. */
 const cache = new Map<string, { at: number; promise: Promise<GitInfo | undefined> }>();
+/** Bound on the cache: the oldest entry goes first once the cap is reached. */
+export const MAX_GIT_CACHE_ENTRIES = 200;
 
 export function clearGitCache(): void {
   cache.clear();
+}
+
+/** Test hook: how many entries the bounded cache currently holds. */
+export function gitCacheSizeForTests(): number {
+  return cache.size;
 }
 
 async function fetchGitInfo(cwd: string): Promise<GitInfo | undefined> {
@@ -75,9 +82,29 @@ async function fetchGitInfo(cwd: string): Promise<GitInfo | undefined> {
 }
 
 export function gitInfo(cwd: string): Promise<GitInfo | undefined> {
+  const now = Date.now();
   const hit = cache.get(cwd);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.promise;
-  const entry = { at: Date.now(), promise: fetchGitInfo(cwd) };
+  if (hit) {
+    if (now - hit.at < CACHE_MS) {
+      // Refresh recency: the oldest-reached entry is evicted first.
+      cache.delete(cwd);
+      cache.set(cwd, hit);
+      return hit.promise;
+    }
+    // Expired: drop it so a stale entry never pins the map.
+    cache.delete(cwd);
+  }
+  // Sweep expired entries on access.
+  for (const [key, value] of cache) {
+    if (now - value.at >= CACHE_MS) cache.delete(key);
+  }
+  // Cap the size, dropping the oldest first.
+  while (cache.size >= MAX_GIT_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  const entry = { at: now, promise: fetchGitInfo(cwd) };
   cache.set(cwd, entry);
   return entry.promise;
 }

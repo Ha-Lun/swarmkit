@@ -2,8 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
-import { clearGitCache, gitInfo } from '../server/git.ts';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { clearGitCache, gitCacheSizeForTests, gitInfo, MAX_GIT_CACHE_ENTRIES } from '../server/git.ts';
 
 const GIT_ENV = {
   ...process.env,
@@ -124,5 +124,39 @@ describe('gitInfo', () => {
     clearGitCache();
     const third = await gitInfo(dir);
     expect(third!.dirty).toBe(1);
+  });
+
+  it('evicts expired entries on access instead of leaking them', async () => {
+    const nowSpy = vi.spyOn(Date, 'now');
+    try {
+      let t = 1_000_000;
+      nowSpy.mockImplementation(() => t);
+      clearGitCache();
+      const a = await makeTemp();
+      const b = await makeTemp();
+      await gitInfo(a);
+      await gitInfo(b);
+      expect(gitCacheSizeForTests()).toBe(2);
+      // Past the TTL: touching a new cwd sweeps the stale entries.
+      t += 6000;
+      const c = await makeTemp();
+      await gitInfo(c);
+      expect(gitCacheSizeForTests()).toBe(1);
+    } finally {
+      nowSpy.mockRestore();
+      clearGitCache();
+    }
+  });
+
+  it('caps the cache size, dropping the oldest entries first', async () => {
+    clearGitCache();
+    const dirs: string[] = [];
+    for (let i = 0; i < MAX_GIT_CACHE_ENTRIES + 25; i++) {
+      dirs.push(await makeTemp());
+    }
+    for (const d of dirs) {
+      await gitInfo(d);
+    }
+    expect(gitCacheSizeForTests()).toBeLessThanOrEqual(MAX_GIT_CACHE_ENTRIES);
   });
 });

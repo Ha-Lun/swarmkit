@@ -1,7 +1,8 @@
 // Push notifications: the subscription store ($XDG_CONFIG_HOME/swarmkit/push.json) and the
 // notifier that turns ServerEvents into pushes. Sending itself lives in webpush.ts.
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { chmod, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { PushEvents, PushPayload, PushSendResult, Runtime, ServerEvent, SessionSummary, Status, WorkerTask } from '../src/shared/types.ts';
@@ -19,6 +20,8 @@ const RECENT_SESSION_MS = 60_000;
 const FINISHED_COOLDOWN_MS = 45_000;
 /** State kept per session/worker is capped; the oldest entries go first. */
 const MAX_TRACKED = 2000;
+/** Hard cap on the push store file we are willing to read (holds the VAPID private key). */
+const MAX_PUSH_STORE_BYTES = 1024 * 1024;
 
 function capMap<K, V>(m: Map<K, V>): void {
   for (const k of m.keys()) {
@@ -137,16 +140,48 @@ function parseStoreData(raw: string): StoreData | null {
   return vapid ? { vapid, subscriptions } : { subscriptions };
 }
 
+async function ensurePrivateDir(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const st = await lstat(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('push store directory is not a plain directory');
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+    throw new Error('push store directory is owned by another user');
+  }
+  if ((st.mode & 0o077) !== 0) await chmod(dir, 0o700);
+}
+
 async function writeStoreFile(file: string, data: StoreData): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  await ensurePrivateDir(path.dirname(file));
   const tmp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+  // No unlink here: with O_EXCL an EEXIST failure means the tmp name belongs to a file
+  // this call did not create, so it must be left alone.
+  const handle = await open(
+    tmp,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+    0o600,
+  );
   try {
-    await writeFile(tmp, JSON.stringify(data), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    await handle.chmod(0o600);
+    const buf = Buffer.from(JSON.stringify(data), 'utf8');
+    let off = 0;
+    while (off < buf.length) {
+      const { bytesWritten } = await handle.write(buf, off, buf.length - off);
+      off += bytesWritten;
+    }
+    await handle.datasync().catch(() => undefined);
   } catch (e) {
+    await handle.close().catch(() => undefined);
     await unlink(tmp).catch(() => undefined);
     throw e;
   }
-  await rename(tmp, file);
+  await handle.close().catch(() => undefined);
+  try {
+    await rename(tmp, file);
+  } catch (e) {
+    // A failed rename must not leave tmp (which holds the VAPID private key) on disk.
+    await unlink(tmp).catch(() => undefined);
+    throw e;
+  }
 }
 
 export function createPushStore(file = pushFilePath(), generate: () => VapidKeys = generateVapidKeys): PushStore {
@@ -154,22 +189,38 @@ export function createPushStore(file = pushFilePath(), generate: () => VapidKeys
   let loadPromise: Promise<StoreData> | undefined;
 
   async function readFromDisk(): Promise<StoreData> {
-    let raw: string;
+    let handle;
     try {
-      raw = await readFile(file, 'utf8');
+      // O_NONBLOCK: a FIFO planted at the path must not hang open() before the isFile() check.
+      handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
         return { subscriptions: [] };
       }
-      console.warn('push store read failed:', err);
-      return { subscriptions: [] };
+      throw new Error('push store cannot be opened');
     }
-    const parsed = parseStoreData(raw);
-    if (!parsed) {
-      console.warn(`push store file ${file} is corrupt; treating as empty`);
-      return { subscriptions: [] };
+    try {
+      const st = await handle.stat();
+      if (!st.isFile()) throw new Error('push store is not a regular file');
+      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+        throw new Error('push store is owned by another user');
+      }
+      if (st.size > MAX_PUSH_STORE_BYTES) throw new Error('push store is too large');
+      if ((st.mode & 0o077) !== 0) await handle.chmod(0o600);
+      const buf = Buffer.alloc(st.size);
+      let off = 0;
+      while (off < buf.length) {
+        const { bytesRead } = await handle.read(buf, off, buf.length - off, off);
+        if (bytesRead === 0) break;
+        off += bytesRead;
+      }
+      const raw = buf.subarray(0, off).toString('utf8');
+      const parsed = parseStoreData(raw);
+      if (!parsed) throw new Error('push store is not valid JSON');
+      return parsed;
+    } finally {
+      await handle.close().catch(() => undefined);
     }
-    return parsed;
   }
 
   function load(): Promise<StoreData> {
@@ -503,8 +554,6 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
     },
 
     async sendTest(endpoint: string): Promise<PushSendResult> {
-      const sub = await deps.store.get(endpoint);
-      if (!sub) return 'error';
       const payload: PushPayload = {
         title: 'SwarmKit',
         body: 'Test notification',
@@ -513,6 +562,9 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
         test: true,
       };
       try {
+        // Inside the try: a corrupt store must resolve 'error', not throw a 500.
+        const sub = await deps.store.get(endpoint);
+        if (!sub) return 'error';
         const keys = await deps.store.keys();
         const outcome = await deps.send(sub, JSON.stringify(payload), keys, {
           subject: deps.subject,

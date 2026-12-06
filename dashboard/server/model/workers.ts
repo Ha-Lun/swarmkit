@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { pidAlive } from '../registry.ts';
 import { MAX_DETAIL } from '../../src/shared/types.ts';
 import type { AgentNode, ServerEvent, WorkerInfo } from '../../src/shared/types.ts';
 import type { SessionTree } from './reducer.ts';
@@ -244,12 +245,10 @@ async function taskDied(node: AgentNode, repo: string): Promise<boolean> {
   }
   const pid = Number.parseInt(pidText.trim(), 10);
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return false; // still running
-  } catch {
-    return true;
-  }
+  // pidAlive handles EPERM (alive) vs ESRCH (dead) and rejects a recycled pid whose
+  // cmdline no longer belongs to a task CLI.
+  const match = node.worker!.lane === 'agy' ? 'agy-task' : 'opencode-task';
+  return !pidAlive(pid, match);
 }
 
 function markFinished(node: AgentNode, status: AgentNode['status']): ServerEvent[] {
