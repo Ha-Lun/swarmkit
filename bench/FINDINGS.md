@@ -141,3 +141,26 @@ Findings:
 Decision (approved 2026-11-20): reviews and plan critiques move from Neon xhigh to Neon
 high. Hydrogen high stays the implementation default and becomes the dashboard's
 agy lead default.
+
+## Carbon (2026-11-26)
+
+This round used the same R1 and R2 tasks and the same quota method as the Neon vs
+Hydrogen bench. Carbon ran under SWARMKIT_BENCH=1 as a bench-only agy-task model.
+Carbon has no xhigh effort.
+
+| Task | Model | Wall | Tokens | 5 h quota | Weekly | Result |
+|---|---|---|---|---|---|---|
+| R1 | Carbon high | 801 s | 242k | 38.7% | 9.7% | partial: found that a cached `EMPTY_STORE` leaves values unredacted for 1 s, but blamed `loadStore()` for not refreshing the cache, so its fix misses the rename-save gap 03c0666 closes; plus 1 low finding (`storeFailing` never reset) |
+| R2 | Carbon high | 897 s | 386k | 54.1% | 13.7% | no answer: the 5 h quota ran out mid-run (HTTP 429) |
+
+Findings:
+1. Carbon costs about 0.15 points of 5 h quota per 1k tokens. Neon costs about
+   0.02 and Hydrogen about 0.01, so Carbon is about 7x Neon per token. Carbon
+   high on R1 cost 13x Neon high (3.0%) and did no better.
+2. These two runs used the whole 5 h quota and 23% of the weekly quota. One
+   Carbon review costs about as much as 10 Neon high reviews.
+3. The Orchestrator (Neon) run on I1 could not start because the quota was
+   spent, so it was not measured.
+
+Recommendation (not yet approved): do not adopt Carbon for any role. Argon
+leaves Antigravity on 2026-11-30 and was not rerun.

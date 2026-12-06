@@ -1491,7 +1491,9 @@ BACKENDS = {
                  "model": "gemini-4-hydrogen-high", "cmd": agy_cmd, "parse": agy_parse, "grace": 30,
                  "allowed": ("gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
                              "gemini-4-hydrogen-xhigh",
-                             "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh")},
+                             "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh"),
+                 # benchmark candidates: accepted only under SWARMKIT_BENCH=1, never for real work
+                 "bench_only": ("gemini-4-carbon-high", "gemini-pro-orchestrator-neon")},
     "opencode-task": {"cli": "opencode", "env": "OPENCODE_TASK", "home": ".opencode-tasks",
                       "model": "opencode-go/muse-spark-1.3-contributor", "cmd": opencode_cmd,
                       "parse": opencode_parse, "grace": 0, "proc_env": opencode_env, "watch": tool_failure,
