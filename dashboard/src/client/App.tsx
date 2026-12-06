@@ -59,13 +59,39 @@ function useTicker(active: boolean): number {
   return now;
 }
 
+/** An input whose focus means the user may be typing (raises the keyboard). */
+const TEXT_ENTRY_INPUTS: ReadonlySet<string> = new Set(['text', 'password', 'search', 'email', 'url', 'tel', 'number']);
+
+/** A focused text input, textarea or contenteditable: the keyboard may be up. Pure for tests. */
+export function isTextEntry(active: { tagName?: unknown; type?: unknown; isContentEditable?: unknown } | null | undefined): boolean {
+  if (!active) return false;
+  if (active.isContentEditable === true) return true;
+  const tag = typeof active.tagName === 'string' ? active.tagName.toUpperCase() : '';
+  if (tag === 'TEXTAREA') return true;
+  if (tag !== 'INPUT') return false;
+  // Checkbox, radio, buttons and range take focus but never raise the keyboard.
+  const t = typeof active.type === 'string' && active.type ? active.type.toLowerCase() : 'text';
+  return TEXT_ENTRY_INPUTS.has(t);
+}
+
+/** Pinch-zoom also shrinks the visual viewport: only count the gap as a keyboard
+ *  inset while the user is typing, otherwise zooming hides the status bar. Pure for tests. */
+export function keyboardInset(
+  innerHeight: number,
+  viewportHeight: number,
+  active: { tagName?: unknown; type?: unknown; isContentEditable?: unknown } | null | undefined,
+): number {
+  if (!isTextEntry(active)) return 0;
+  return Math.max(0, Math.round(innerHeight - viewportHeight));
+}
+
 /** Pad the composer zone above the on-screen keyboard (visualViewport, iOS-safe). */
 function useKeyboardInset(): void {
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
     const apply = () => {
-      const kb = Math.max(0, Math.round(window.innerHeight - vv.height));
+      const kb = keyboardInset(window.innerHeight, vv.height, document.activeElement);
       document.documentElement.style.setProperty('--kb', `${kb}px`);
       // the status bar sits below the composer: hide it while the keyboard is up
       document.documentElement.classList.toggle('kb-open', kb > 0);
@@ -690,6 +716,29 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
     }
   }, [state.selectedId, state.details, backend, guard, retryNonce]);
 
+  // Live events that arrived before the detail GET resolved were dropped (no cached
+  // detail to merge into): refetch once so the selected session catches up.
+  // The flag clears on success; a failed refetch keeps it for the next missed event.
+  const staleCount = state.selectedId ? (state.staleDetail[state.selectedId] ?? 0) : 0;
+  useEffect(() => {
+    if (!state.selectedId || staleCount <= 0) return;
+    const id = state.selectedId;
+    guard(backend.detail(id))
+      .then((d) => {
+        if (!d) return;
+        dispatch({ type: 'detail', detail: d });
+        dispatch({ type: 'clearStale', sessionId: id });
+      })
+      .catch(() => undefined);
+  }, [state.selectedId, staleCount, backend, guard]);
+
+  // A removed-while-selected session raises a transient notice: clear it after a few seconds.
+  useEffect(() => {
+    if (!state.notice) return;
+    const t = window.setTimeout(() => dispatch({ type: 'notice', notice: null }), 5000);
+    return () => window.clearTimeout(t);
+  }, [state.notice]);
+
   // Git state of the open session's cwd: refetched on open, on status changes and every 10 s while visible,
   // since the lead and its workers change files and branches as it runs.
   const [git, setGit] = useState<{ id: string; info?: GitInfo } | null>(null);
@@ -829,10 +878,12 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
   );
 
   const decide = useCallback(
-    (p: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => {
-      void guardSilent(backend.decide(p.id, allow, message, answers, opts));
+    (p: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions): Promise<void> => {
+      // Return the promise so the panel can re-enable and show the error on failure;
+      // guard still flips to the token screen on 401, which resolves here.
+      return guard(backend.decide(p.id, allow, message, answers, opts)).then(() => undefined);
     },
-    [backend, guardSilent],
+    [backend, guard],
   );
 
   // ---- restart after a pack install ----
@@ -940,11 +991,8 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
     setReturnStay(false);
   }, [activeAgentId, detail?.id]);
 
-  useEffect(() => {
-    if (!showReturn || returnStay) return;
-    const t = window.setTimeout(() => setActiveAgentId('root'), 3000);
-    return () => window.clearTimeout(t);
-  }, [showReturn, returnStay, activeAgentId, detail?.id]);
+  // No auto-return timer: the Return banner stays until the user picks Stay or
+  // another agent, so the UI never moves them away on its own.
 
   const ended = !!selected && endedDraft?.id === selected.id;
   const running = selected && !ended ? selected.status === 'running' || selected.status === 'waiting' : false;
@@ -1041,6 +1089,11 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
           {view === 'session' && selected?.untrustedProject && (
             <p className="notice" role="note">
               {UNTRUSTED_NOTICE}
+            </p>
+          )}
+          {state.notice && (
+            <p className="notice" role="status">
+              {state.notice}
             </p>
           )}
           {!state.connected && !mock && (

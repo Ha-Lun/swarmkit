@@ -61,7 +61,9 @@ export function startPresence(sink: PresenceSink, env: PresenceEnv = defaultEnv(
   env.win.addEventListener('pageshow', report);
   env.win.addEventListener('pagehide', leave);
   return () => {
-    stopTimer();
+    // Unmounting without this leaves the server holding prompts for a dead tab:
+    // report the tab as gone with a keepalive so the beacon survives unload.
+    leave();
     env.doc.removeEventListener('visibilitychange', report);
     env.win.removeEventListener('pageshow', report);
     env.win.removeEventListener('pagehide', leave);

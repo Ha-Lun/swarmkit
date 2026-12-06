@@ -14,7 +14,8 @@ interface Props {
   untrusted?: boolean;
   /** The session's folder: lets the paste guard offer to store a key typed into an answer. */
   cwd?: string;
-  onDecide: (allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void;
+  /** Resolves when the decision lands; rejects on failure (a 401 is handled by the caller's guard). */
+  onDecide: (allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void | Promise<unknown>;
 }
 
 interface AskOption {
@@ -136,10 +137,17 @@ export function fallbackQuestionTexts(input: unknown): string[] {
   return out;
 }
 
+/** Message for a decision that never landed: the buttons re-enable so the user can retry. */
+export function permissionErrorMessage(e: unknown): string {
+  return e instanceof Error && e.message ? e.message : 'Could not send the decision.';
+}
+
 export function PermissionPanel({ request, untrusted = false, cwd = '', onDecide }: Props) {
   const secretGuard = useSecretGuard(cwd, request.sessionId);
   const [answer, setAnswer] = useState('');
   const [busy, setBusy] = useState(false);
+  // Failed decision text, shown inline with role="alert" so the user can retry.
+  const [decideError, setDecideError] = useState<string | null>(null);
   // Synchronous double-submit guard: set before setBusy so a second click in
   // the same tick cannot slip through while `busy` is still false.
   const submittedRef = useRef(false);
@@ -194,7 +202,14 @@ export function PermissionPanel({ request, untrusted = false, cwd = '', onDecide
     if (submittedRef.current) return;
     submittedRef.current = true;
     setBusy(true);
-    onDecide(allow, message, ans, opts);
+    setDecideError(null);
+    // The decision may fail (offline, 500): await it so the buttons re-enable
+    // and the error shows instead of stranding the card on a spinner.
+    void Promise.resolve(onDecide(allow, message, ans, opts)).catch((e: unknown) => {
+      submittedRef.current = false;
+      setBusy(false);
+      setDecideError(permissionErrorMessage(e));
+    });
   };
 
   const isTerminal = request.terminal === true;
@@ -437,6 +452,11 @@ export function PermissionPanel({ request, untrusted = false, cwd = '', onDecide
 
       {guardWarning}
       {secretGuard.dialog}
+      {decideError && (
+        <p className="continue-error" role="alert">
+          {decideError}
+        </p>
+      )}
 
       {isTerminal && (
         <p className="perm-note">The terminal session is waiting for this answer.</p>

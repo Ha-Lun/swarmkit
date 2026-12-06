@@ -70,6 +70,8 @@ export function FolderPicker({ backend, guard, cwd, onCwd, labelledby }: Props) 
   const [hidden, setHidden] = useState(false);
   const [recents, setRecents] = useState<string[]>([]);
   const [failed, setFailed] = useState(false);
+  // A failed recents/home fetch (swallowed before): same inline error + Retry as the listing.
+  const [auxFailed, setAuxFailed] = useState(false);
   const [reload, setReload] = useState(0);
   const [home, setHome] = useState('');
   const [showNew, setShowNew] = useState(false);
@@ -79,6 +81,12 @@ export function FolderPicker({ backend, guard, cwd, onCwd, labelledby }: Props) 
   const newFolderBtnRef = useRef<HTMLButtonElement>(null);
   const { stars, toggle } = useStars(backend);
 
+  // One Retry reruns the listing and the recents/home fetches together.
+  const retryAll = () => {
+    setAuxFailed(false);
+    setReload((n) => n + 1);
+  };
+
   useEffect(() => {
     let alive = true;
     backend
@@ -86,11 +94,13 @@ export function FolderPicker({ backend, guard, cwd, onCwd, labelledby }: Props) 
       .then((list) => {
         if (alive) setRecents(list.slice(0, 6));
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (alive) setAuxFailed(true);
+      });
     return () => {
       alive = false;
     };
-  }, [backend]);
+  }, [backend, reload]);
 
   // The server's default folder is $HOME: it anchors the "~" crumb.
   useEffect(() => {
@@ -100,11 +110,13 @@ export function FolderPicker({ backend, guard, cwd, onCwd, labelledby }: Props) 
       .then((l) => {
         if (alive) setHome(l.path);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (alive) setAuxFailed(true);
+      });
     return () => {
       alive = false;
     };
-  }, [backend]);
+  }, [backend, reload]);
 
   useEffect(() => {
     let alive = true;
@@ -313,6 +325,15 @@ export function FolderPicker({ backend, guard, cwd, onCwd, labelledby }: Props) 
         </div>
       )}
 
+      {auxFailed && !failed && (
+        <p className="fp-empty muted" role="alert">
+          Couldn’t load recent folders.{' '}
+          <button type="button" className="linklike" onClick={retryAll}>
+            Retry
+          </button>
+        </p>
+      )}
+
       {stars.length > 0 && (
         <div className="fp-recents">
           <span className="fp-recents-label">Starred</span>
@@ -338,7 +359,7 @@ export function FolderPicker({ backend, guard, cwd, onCwd, labelledby }: Props) 
       {failed ? (
         <p className="fp-empty muted" role="alert">
           Couldn’t list this folder.{' '}
-          <button type="button" className="linklike" onClick={() => setReload((n) => n + 1)}>
+          <button type="button" className="linklike" onClick={retryAll}>
             Retry
           </button>
         </p>

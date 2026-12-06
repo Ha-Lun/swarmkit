@@ -213,6 +213,13 @@ interface View {
   z: number;
 }
 
+/** Which canvas movements retire auto-fit: real user pans/zooms only. A programmatic
+ *  `reveal` (keyboard focus landing on an off-screen card, the opened agent) must not,
+ *  or tabbing through cards disables auto-fit forever. */
+export function retiresAutoFit(source: 'wheel' | 'drag' | 'pinch' | 'reveal'): boolean {
+  return source === 'wheel' || source === 'drag' || source === 'pinch';
+}
+
 const isLive = (state: Status) => state === 'running' || state === 'waiting';
 
 export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, onOpen, onDecide, untrusted, cwd }: Props) {
@@ -327,7 +334,7 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
       const left = p.x * v.z + v.x;
       const top = p.y * v.z + v.y;
       if (left >= 0 && top >= 0 && left + CARD_W * v.z <= width && top + h * v.z <= r.height) return v;
-      userMoved.current = true;
+      // A programmatic pan: auto-fit stays armed (see retiresAutoFit).
       return { ...v, x: width / 2 - (p.x + CARD_W / 2) * v.z, y: r.height / 2 - (p.y + h / 2) * v.z };
     });
   }, []);
@@ -345,6 +352,7 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
   }, [openNodeId, placedById, heights, reveal]);
 
   const zoomBy = useCallback((factor: number) => {
+    // Explicit zoom buttons: a real user gesture.
     userMoved.current = true;
     setView((v) => {
       const z = Math.min(MAX_Z, Math.max(MIN_Z, v.z * factor));
@@ -365,7 +373,7 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
       const target = e.target as Element | null;
       if (target && typeof target.closest === 'function' && target.closest('.perm, textarea, pre')) return;
       e.preventDefault();
-      userMoved.current = true;
+      if (retiresAutoFit('wheel')) userMoved.current = true;
       if (e.ctrlKey || e.metaKey) {
         const r = el.getBoundingClientRect();
         const px = e.clientX - r.left;
@@ -413,7 +421,7 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
       if (pts.size === 1) {
         if (!dragMoved.current && Math.abs(e.clientX - prev.sx) + Math.abs(e.clientY - prev.sy) > 5) {
           dragMoved.current = true;
-          userMoved.current = true;
+          if (retiresAutoFit('drag')) userMoved.current = true;
           wrapRef.current?.classList.add('is-dragging');
         }
         if (!dragMoved.current) return;
@@ -431,7 +439,7 @@ export function Tree({ nodes, permissions, workers, workersAt, now, openNodeId, 
       if (g && g.dist > 0) {
         e.preventDefault();
         dragMoved.current = true;
-        userMoved.current = true;
+        if (retiresAutoFit('pinch')) userMoved.current = true;
         const panX = mx - g.mx;
         const panY = my - g.my;
         setView((v) => {

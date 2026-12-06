@@ -20,15 +20,30 @@ export interface AppState {
   build?: string;
   /** The server was redeployed since this page loaded: offer a reload. */
   updated?: boolean;
+  /** Missed live events per session: node.event arrived with no cached detail
+   *  (the GET detail had not resolved yet), so App refetches that detail. */
+  staleDetail: Record<string, number>;
+  /** Transient toast, e.g. "This session was removed"; App clears it after a few seconds. */
+  notice: string | null;
 }
 
 export type Action =
   | { type: 'ev'; ev: ServerEvent }
   | { type: 'detail'; detail: SessionDetail }
   | { type: 'select'; sessionId: string | null }
-  | { type: 'connected'; connected: boolean };
+  | { type: 'connected'; connected: boolean }
+  | { type: 'clearStale'; sessionId: string }
+  | { type: 'notice'; notice: string | null };
 
-export const initialState: AppState = { sessions: [], selectedId: null, details: {}, connected: false, workers: [] };
+export const initialState: AppState = {
+  sessions: [],
+  selectedId: null,
+  details: {},
+  connected: false,
+  workers: [],
+  staleDetail: {},
+  notice: null,
+};
 
 const byRecency = (a: SessionSummary, b: SessionSummary) => b.updatedAt - a.updatedAt;
 
@@ -91,8 +106,13 @@ export function reducer(state: AppState, action: Action): AppState {
           const sessions = state.sessions.filter((s) => s.id !== ev.sessionId);
           const details = { ...state.details };
           delete details[ev.sessionId];
-          const selectedId = state.selectedId === ev.sessionId ? null : state.selectedId;
-          return { ...state, sessions, details, selectedId };
+          const staleDetail = { ...state.staleDetail };
+          delete staleDetail[ev.sessionId];
+          const wasSelected = state.selectedId === ev.sessionId;
+          const selectedId = wasSelected ? null : state.selectedId;
+          // Leaving silently strands the user on a blank loader: say what happened.
+          const notice = wasSelected ? 'This session was removed' : state.notice;
+          return { ...state, sessions, details, staleDetail, selectedId, notice };
         }
         case 'node.upsert': {
           const cached = state.details[ev.node.sessionId];
@@ -104,7 +124,16 @@ export function reducer(state: AppState, action: Action): AppState {
         }
         case 'node.event': {
           const cached = state.details[ev.sessionId];
-          if (!cached) return state;
+          if (!cached) {
+            // The detail GET has not resolved yet: the event has nowhere to merge,
+            // so count it and let App refetch once the detail lands.
+            if (ev.sessionId !== state.selectedId) return state;
+            const stale = state.staleDetail[ev.sessionId] ?? 0;
+            return {
+              ...state,
+              staleDetail: { ...state.staleDetail, [ev.sessionId]: stale + 1 },
+            };
+          }
           return {
             ...state,
             details: {
@@ -157,6 +186,16 @@ export function reducer(state: AppState, action: Action): AppState {
 
     case 'select':
       return { ...state, selectedId: action.sessionId };
+
+    case 'clearStale': {
+      if (state.staleDetail[action.sessionId] == null) return state;
+      const staleDetail = { ...state.staleDetail };
+      delete staleDetail[action.sessionId];
+      return { ...state, staleDetail };
+    }
+
+    case 'notice':
+      return { ...state, notice: action.notice };
 
     case 'connected':
       return { ...state, connected: action.connected };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answerFor, answerForQuestion, fallbackQuestionTexts, parseAskQuestions, planRejectMessage } from '../src/client/Permission';
+import { answerFor, answerForQuestion, fallbackQuestionTexts, parseAskQuestions, permissionErrorMessage, planRejectMessage } from '../src/client/Permission';
 
 const opt = (label: string, description = 'd') => ({ label, description });
 
@@ -113,5 +113,17 @@ describe('answerForQuestion', () => {
 
   it('falls back to picks and Other for a question with options', () => {
     expect(answerForQuestion(picker, { picked: ['A'], otherOn: false, otherText: '' })).toBe('A');
+  });
+});
+
+describe('permissionErrorMessage', () => {
+  it('uses the failure message so the user can retry with context', () => {
+    expect(permissionErrorMessage(new Error('Network error: offline'))).toBe('Network error: offline');
+  });
+
+  it('falls back when the failure carries no message', () => {
+    expect(permissionErrorMessage(new Error(''))).toBe('Could not send the decision.');
+    expect(permissionErrorMessage(undefined)).toBe('Could not send the decision.');
+    expect(permissionErrorMessage('boom')).toBe('Could not send the decision.');
   });
 });
