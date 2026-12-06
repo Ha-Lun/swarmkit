@@ -303,6 +303,14 @@ export async function resolveWritten(
   requested: string,
 ): Promise<{ handle: Awaited<ReturnType<typeof open>>; size: number; mtimeMs: number; real: string } | undefined> {
   if (!path.isAbsolute(requested)) return undefined;
+  // lstat BEFORE realpath, the same way writtenArtifacts does: a requested symlink
+  // must be rejected here, since realpath below dereferences it.
+  try {
+    const requestedSt = await lstat(requested);
+    if (requestedSt.isSymbolicLink()) return undefined;
+  } catch {
+    return undefined; // Missing or unreadable.
+  }
   let realCwd: string;
   let realRequested: string;
   try {
@@ -313,9 +321,17 @@ export async function resolveWritten(
   }
   if (realRequested === realCwd || !realRequested.startsWith(realCwd + path.sep) || hiddenPart(realCwd, realRequested)) return undefined;
   for (const p of paths) {
+    const abs = path.resolve(cwd, p);
+    // Skip recorded symlinks the same way writtenArtifacts does.
+    try {
+      const candidateSt = await lstat(abs);
+      if (candidateSt.isSymbolicLink()) continue;
+    } catch {
+      continue; // Missing or unreadable.
+    }
     let real: string;
     try {
-      real = await realpath(path.resolve(cwd, p));
+      real = await realpath(abs);
     } catch {
       continue;
     }

@@ -247,6 +247,19 @@ describe('createPushStore', () => {
     expect((await stat(file)).mode & 0o777).toBe(0o600);
   });
 
+  it('leaves no tmp file behind when the rename fails', async () => {
+    const file = path.join(tmpDir, 'rename-fail.json');
+    await writeFile(file, JSON.stringify({ subscriptions: [] }));
+    const store = createPushStore(file, () => TEST_KEYS);
+    // Warm the cache, then swap the file for a directory so rename(tmp, file) fails.
+    expect(await store.list()).toEqual([]);
+    await rm(file);
+    await mkdir(file, { recursive: true });
+    await expect(store.upsert(makeSub('https://push.example/1', { createdAt: 5_000 }))).rejects.toThrow();
+    const leftovers = (await readdir(tmpDir)).filter(f => f.endsWith('.tmp'));
+    expect(leftovers).toEqual([]);
+  });
+
   it('upserts by endpoint preserving createdAt, removes, and persists across instances', async () => {
     const file = path.join(tmpDir, 'subs.json');
     const store = createPushStore(file, () => TEST_KEYS);
@@ -713,6 +726,25 @@ describe('createPushNotifier', () => {
 
     expect(await notifier.sendTest('https://push.example/gone')).toBe('gone');
     expect(await store.get('https://push.example/gone')).toBeUndefined();
+  });
+
+  it('sendTest returns error instead of throwing when the store read fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const broken: PushStore = {
+      ...makeFakeStore(),
+      get: async () => {
+        throw new Error('corrupt store');
+      },
+    };
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store: broken,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+    });
+    await expect(notifier.sendTest('https://push.example/1')).resolves.toBe('error');
+    expect(rec.calls).toHaveLength(0);
+    expect(warn).toHaveBeenCalled();
   });
   it('review fixes: recent first sight, finished cooldown, unfinished then ok, resume re-end, muted kinds skip the rate limit', async () => {
     let clock = 1_000_000;

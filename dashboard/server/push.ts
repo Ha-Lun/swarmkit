@@ -153,17 +153,13 @@ async function ensurePrivateDir(dir: string): Promise<void> {
 async function writeStoreFile(file: string, data: StoreData): Promise<void> {
   await ensurePrivateDir(path.dirname(file));
   const tmp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
-  let handle;
-  try {
-    handle = await open(
-      tmp,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-      0o600,
-    );
-  } catch (e) {
-    await unlink(tmp).catch(() => undefined);
-    throw e;
-  }
+  // No unlink here: with O_EXCL an EEXIST failure means the tmp name belongs to a file
+  // this call did not create, so it must be left alone.
+  const handle = await open(
+    tmp,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+    0o600,
+  );
   try {
     await handle.chmod(0o600);
     const buf = Buffer.from(JSON.stringify(data), 'utf8');
@@ -179,7 +175,13 @@ async function writeStoreFile(file: string, data: StoreData): Promise<void> {
     throw e;
   }
   await handle.close().catch(() => undefined);
-  await rename(tmp, file);
+  try {
+    await rename(tmp, file);
+  } catch (e) {
+    // A failed rename must not leave tmp (which holds the VAPID private key) on disk.
+    await unlink(tmp).catch(() => undefined);
+    throw e;
+  }
 }
 
 export function createPushStore(file = pushFilePath(), generate: () => VapidKeys = generateVapidKeys): PushStore {
@@ -552,8 +554,6 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
     },
 
     async sendTest(endpoint: string): Promise<PushSendResult> {
-      const sub = await deps.store.get(endpoint);
-      if (!sub) return 'error';
       const payload: PushPayload = {
         title: 'SwarmKit',
         body: 'Test notification',
@@ -562,6 +562,9 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
         test: true,
       };
       try {
+        // Inside the try: a corrupt store must resolve 'error', not throw a 500.
+        const sub = await deps.store.get(endpoint);
+        if (!sub) return 'error';
         const keys = await deps.store.keys();
         const outcome = await deps.send(sub, JSON.stringify(payload), keys, {
           subject: deps.subject,

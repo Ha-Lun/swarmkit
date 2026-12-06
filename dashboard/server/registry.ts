@@ -426,17 +426,30 @@ export class WorkerRegistry {
       }
     }
     const { lines, rest } = extractLines(buf);
-    const hadLines = lines.length > 0;
-    // best-effort: also parse a trailing partial line (a rewritten log may end without '\n')
-    if (!hadLines && rest.length > 0) lines.push(rest.toString('utf8'));
+    // A first read (or a shrink) may land on a half-written event with no trailing
+    // newline: keep it as a partial prefix for the next append. A rewritten log may
+    // also end with a complete event but no '\n' — consume that best-effort, but only
+    // when it actually parses as JSON, otherwise the prefix would be discarded and the
+    // event lost once its remainder arrives.
+    let consumedRest = false;
+    if (lines.length === 0 && rest.length > 0) {
+      try {
+        JSON.parse(rest.toString('utf8'));
+        lines.push(rest.toString('utf8'));
+        consumedRest = true;
+      } catch {
+        // Half-written first event: preserved as `rest` below.
+      }
+    }
     const parsed = parseOpencodeLog(lines.join('\n'));
+    const keptRest = consumedRest ? Buffer.alloc(0) : rest;
     const entry: LogCacheEntry = {
       ...parsed,
       mtimeMs: st.mtimeMs,
       size: st.size,
       // Keep an unconsumed trailing partial line for the next append instead of skipping it.
-      offset: hadLines ? cutAt + buf.length - rest.length : cutAt + buf.length,
-      rest: hadLines ? rest : Buffer.alloc(0),
+      offset: cutAt + buf.length - keptRest.length,
+      rest: keptRest,
     };
     this.logCache.set(dir, entry);
     return entry;
