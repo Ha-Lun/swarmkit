@@ -5,35 +5,11 @@
 // innerHTML is never used for author-supplied content.
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { CHUNK_RELOAD_KEY, shouldReloadChunk } from './chunkReload';
+import { chunkGuardStorage, chunkReloadDecision } from './chunkReload';
 
 const CODE_LIMIT = 20_000;
 
 let mermaidInitialized = false;
-
-/** After a redeploy the lazy mermaid chunk 404s: reload once (guarded), else show the error. Pure for tests. */
-export function chunkImportAction(now: number, stored: string | null | undefined): 'reload' | 'error' {
-  return shouldReloadChunk(now, stored) ? 'reload' : 'error';
-}
-
-/** Reload once through the stale-chunk guard; false when the guard says the error is real. */
-function reloadChunkOnce(): boolean {
-  const now = Date.now();
-  let stored: string | null = null;
-  try {
-    stored = sessionStorage.getItem(CHUNK_RELOAD_KEY);
-  } catch {
-    stored = null; // private mode: treat as never reloaded, reload once
-  }
-  if (chunkImportAction(now, stored) === 'error') return false;
-  try {
-    sessionStorage.setItem(CHUNK_RELOAD_KEY, String(now));
-  } catch {
-    // Private mode: still reload; the fresh chunk URLs should load.
-  }
-  window.location.reload();
-  return true;
-}
 
 export function Mermaid({ code }: { code: string }): ReactElement {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -50,8 +26,12 @@ export function Mermaid({ code }: { code: string }): ReactElement {
         mod = await import('mermaid');
       } catch {
         // A failed dynamic import (not a render error) after a redeploy is a
-        // stale chunk: reload once, otherwise show the diagram error.
-        if (!cancelled && !reloadChunkOnce()) setFailed(true);
+        // stale chunk: reload once through the shared guard, otherwise show
+        // the diagram error. A throwing storage shows the error (no loop).
+        if (!cancelled) {
+          if (chunkReloadDecision(Date.now(), chunkGuardStorage()) === 'reload') window.location.reload();
+          else setFailed(true);
+        }
         return;
       }
       try {

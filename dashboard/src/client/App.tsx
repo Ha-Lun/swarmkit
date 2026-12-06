@@ -1,7 +1,7 @@
 // Top-level app: routing state and chrome (the backend is resolved in main.tsx).
 import { Component, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
-import type { DecideOptions, GitInfo, PermissionRequest, SessionSummary, WorkerTask } from '../shared/types';
+import type { DecideOptions, GitInfo, PermissionRequest, SessionDetail, SessionSummary, WorkerTask } from '../shared/types';
 import { ApiError, authenticate } from './api';
 import type { FleetBackend, Guard } from './api';
 import { Archive } from './Archive';
@@ -99,9 +99,16 @@ function useKeyboardInset(): void {
     apply();
     vv.addEventListener('resize', apply);
     vv.addEventListener('scroll', apply);
+    // Focus alone changes the inset (pinch-zoom never fires resize): recompute on
+    // focus moves too. focusout reads the stale element, so defer past the switch.
+    const onFocusOut = () => queueMicrotask(apply);
+    document.addEventListener('focusin', apply);
+    document.addEventListener('focusout', onFocusOut);
     return () => {
       vv.removeEventListener('resize', apply);
       vv.removeEventListener('scroll', apply);
+      document.removeEventListener('focusin', apply);
+      document.removeEventListener('focusout', onFocusOut);
     };
   }, []);
 }
@@ -609,6 +616,36 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
     [guard],
   );
 
+  // One owner for every detail GET: each launch is stamped with a shared sequence
+  // and only the latest response for its id lands, so an older, slower response
+  // can never overwrite newer data. Responses after unmount are ignored.
+  const detailSeq = useRef(0);
+  const detailFlight = useRef<{ id: string; seq: number } | null>(null);
+  const detailQueued = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => () => {
+    mountedRef.current = false;
+  }, []);
+  const launchDetail = useCallback(
+    (id: string): Promise<{ detail: SessionDetail | undefined; latest: boolean }> => {
+      const seq = ++detailSeq.current;
+      detailFlight.current = { id, seq };
+      return guard(backend.detail(id)).then(
+        (d) => {
+          if (!mountedRef.current) return { detail: undefined, latest: false };
+          if (detailFlight.current?.seq !== seq) return { detail: undefined, latest: false };
+          detailFlight.current = null;
+          return { detail: d ?? undefined, latest: true };
+        },
+        () => {
+          if (detailFlight.current?.seq === seq) detailFlight.current = null;
+          return { detail: undefined, latest: true as const };
+        },
+      );
+    },
+    [backend, guard],
+  );
+
   useKeyboardInset();
 
   // Usage report shared by the landing panel and the sidebar pill.
@@ -629,14 +666,14 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
           // anything missed while offline lands.
           const sel = stateRef.current.selectedId;
           if (sel) {
-            guardSilent(backend.detail(sel)).then((d) => {
-              if (d) dispatch({ type: 'detail', detail: d });
+            void launchDetail(sel).then(({ detail }) => {
+              if (detail) dispatch({ type: 'detail', detail });
             });
           }
         }
       },
     );
-  }, [backend, guardSilent]);
+  }, [backend, launchDetail]);
 
   // Initial session list (the hello event also refreshes it).
   useEffect(() => {
@@ -706,31 +743,30 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
       setActiveAgentId('root');
       setReturnStay(false);
     }
-    if (state.selectedId && !state.details[state.selectedId]) {
-      guard(backend.detail(state.selectedId))
-        .then((d) => {
-          if (d) dispatch({ type: 'detail', detail: d });
-          else setLoadError(true);
-        })
-        .catch(() => setLoadError(true));
-    }
-  }, [state.selectedId, state.details, backend, guard, retryNonce]);
-
-  // Live events that arrived before the detail GET resolved were dropped (no cached
-  // detail to merge into): refetch once so the selected session catches up.
-  // The flag clears on success; a failed refetch keeps it for the next missed event.
-  const staleCount = state.selectedId ? (state.staleDetail[state.selectedId] ?? 0) : 0;
-  useEffect(() => {
-    if (!state.selectedId || staleCount <= 0) return;
     const id = state.selectedId;
-    guard(backend.detail(id))
-      .then((d) => {
-        if (!d) return;
-        dispatch({ type: 'detail', detail: d });
-        dispatch({ type: 'clearStale', sessionId: id });
-      })
-      .catch(() => undefined);
-  }, [state.selectedId, staleCount, backend, guard]);
+    if (id == null) return;
+    if (detailQueued.current != null && detailQueued.current !== id) detailQueued.current = null;
+    if (detailFlight.current?.id === id) {
+      // A GET for this id is already in flight: coalesce to it, plus at most one
+      // queued follow-up for events that land meanwhile. The reducer clears the
+      // stale flag when a detail lands, so the queued run covers the gap.
+      if (state.details[id] != null && (state.staleDetail[id] ?? 0) > 0) detailQueued.current = id;
+      return;
+    }
+    const needsInitial = state.details[id] == null;
+    if (!needsInitial && (state.staleDetail[id] ?? 0) <= 0 && detailQueued.current !== id) return;
+    detailQueued.current = null;
+    void launchDetail(id).then(({ detail, latest }) => {
+      if (!latest) return; // out-of-order or after cleanup: a newer GET owns this id
+      if (detail) {
+        dispatch({ type: 'detail', detail });
+        setLoadError(false);
+      } else if (needsInitial) {
+        setLoadError(true);
+      }
+      // A failed catch-up keeps its stale flag: the next missed event retries.
+    });
+  }, [state.selectedId, state.details, state.staleDetail, backend, guard, launchDetail, retryNonce]);
 
   // A removed-while-selected session raises a transient notice: clear it after a few seconds.
   useEffect(() => {
@@ -951,11 +987,11 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
       setEndedDraft(null);
       setOpusFor(null);
       setView('session');
-      guardSilent(backend.detail(id)).then((d) => {
-        if (d) dispatch({ type: 'detail', detail: d });
+      void launchDetail(id).then(({ detail }) => {
+        if (detail) dispatch({ type: 'detail', detail });
       });
     },
-    [backend, guardSilent],
+    [launchDetail],
   );
 
   // A fork (terminal continue-as-a-copy) creates a new id: select it too, or the UI
@@ -1205,9 +1241,12 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
 
           {view === 'session' && selected && showReturn && !returnStay && (
             <div className="chat-return" role="status">
-              <span>✓ {returnName} finished — returning to Main</span>
+              <span>✓ {returnName} finished</span>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setActiveAgentId('root')}>
+                Return to Main
+              </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReturnStay(true)}>
-                Stay
+                Dismiss
               </button>
             </div>
           )}
@@ -1290,6 +1329,8 @@ function App({ backend, mock }: { backend: FleetBackend; mock: boolean }) {
         usage={usage.report ?? undefined}
         usageLoading={usage.loading}
         onRefreshUsage={usage.refresh}
+        usageStale={usage.stale}
+        usageUpdatedAt={usage.updatedAt}
         onOpenWorkers={() => setView('workers')}
         onOpenArchive={() => setView('archive')}
       />

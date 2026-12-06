@@ -84,8 +84,7 @@ describe('node.event before the detail arrives', () => {
   });
 });
 
-describe('session.removed for the selected session', () => {
-  const removed = (sessionId: string) => ({ type: 'session.removed' as const, sessionId });
+describe('session.removed for the selected session', () => {  const removed = (sessionId: string) => ({ type: 'session.removed' as const, sessionId });
 
   it('leaves the session and raises a transient notice', () => {
     const state = selectedStateWithDetail('s1');
@@ -113,5 +112,36 @@ describe('session.removed for the selected session', () => {
     expect(cleared.notice).toBeNull();
     const set = reducer(initialState, { type: 'notice', notice: 'This session was removed' });
     expect(set.notice).toBe('This session was removed');
+  });
+});
+
+describe('staleDetail clearing', () => {
+  const staleState = (): AppState => ({
+    ...selectedStateWithDetail('s1'),
+    staleDetail: { s1: 2, s2: 1 },
+  });
+
+  it('a landed detail clears the stale flag for that id only', () => {
+    const detail = {
+      id: 's1',
+      nodes: [{ id: 'root', sessionId: 's1', events: [] }],
+      permissions: [],
+    } as unknown as SessionDetail;
+    const next = reducer(staleState(), { type: 'detail', detail });
+    expect(next.staleDetail['s1']).toBeUndefined();
+    expect(next.staleDetail['s2']).toBe(1);
+    expect(next.details['s1']).toBe(detail);
+  });
+
+  it('selecting a session clears the stale flag for that id only', () => {
+    const next = reducer(staleState(), { type: 'select', sessionId: 's1' });
+    expect(next.selectedId).toBe('s1');
+    expect(next.staleDetail['s1']).toBeUndefined();
+    expect(next.staleDetail['s2']).toBe(1);
+  });
+
+  it('selecting away keeps every stale flag', () => {
+    const next = reducer(staleState(), { type: 'select', sessionId: null });
+    expect(next.staleDetail).toEqual({ s1: 2, s2: 1 });
   });
 });

@@ -176,16 +176,25 @@ export function reducer(state: AppState, action: Action): AppState {
 
     case 'detail': {
       const sessions = mergeSessions(state.sessions, action.detail);
+      // The fresh detail supersedes any missed-event refetch signal for this id.
+      const staleDetail = { ...state.staleDetail };
+      delete staleDetail[action.detail.id];
       return {
         ...state,
         sessions,
         details: { ...state.details, [action.detail.id]: action.detail },
+        staleDetail,
         selectedId: state.selectedId,
       };
     }
 
-    case 'select':
-      return { ...state, selectedId: action.sessionId };
+    case 'select': {
+      // A fresh selection refetches the detail anyway: drop its stale signal.
+      if (action.sessionId == null) return { ...state, selectedId: action.sessionId };
+      const staleDetail = { ...state.staleDetail };
+      delete staleDetail[action.sessionId];
+      return { ...state, selectedId: action.sessionId, staleDetail };
+    }
 
     case 'clearStale': {
       if (state.staleDetail[action.sessionId] == null) return state;

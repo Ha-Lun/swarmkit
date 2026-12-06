@@ -2,26 +2,15 @@ import { createRoot } from 'react-dom/client';
 import AppRoot from './App';
 import { apiBackend } from './api';
 import type { FleetBackend } from './api';
-import { CHUNK_RELOAD_KEY, shouldReloadChunk } from './chunkReload';
+import { chunkGuardStorage, chunkReloadDecision } from './chunkReload';
 import './styles.css';
 
 // A redeploy empties dist/: stale lazy chunks 404 as JSON. Reload once for the
-// fresh index.html; the sessionStorage guard stops reload loops.
+// fresh index.html; the sessionStorage guard stops reload loops, and a storage
+// that throws (no read or write receipt) shows the error instead of looping.
 window.addEventListener('vite:preloadError', (event) => {
-  const now = Date.now();
-  let last: string | null = null;
-  try {
-    last = sessionStorage.getItem(CHUNK_RELOAD_KEY);
-  } catch {
-    // Storage unavailable: fall through and reload once.
-  }
-  if (!shouldReloadChunk(now, last)) return;
+  if (chunkReloadDecision(Date.now(), chunkGuardStorage()) === 'error') return;
   event.preventDefault();
-  try {
-    sessionStorage.setItem(CHUNK_RELOAD_KEY, String(now));
-  } catch {
-    // Private mode: still reload; the fresh chunk URLs should load.
-  }
   window.location.reload();
 });
 
