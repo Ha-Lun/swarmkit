@@ -348,6 +348,10 @@ export class SdkSessions {
   private lastImagePrune = 0;
   /** Session ids with a pollWorkers call in flight (one poll at a time per session). */
   private polling = new Set<string>();
+  /** Session ids with a resume/restart call in flight (deduplicates concurrent requests). */
+  private inFlight = new Map<string, Promise<string>>();
+  /** cwds with a primeCommands call in flight. */
+  private priming = new Map<string, Promise<void>>();
   /** Permission-hook bridge for agy runtime sessions (one handler per hook secret). */
   private readonly bridge = new AgyHookBridge();
   private readonly acpFactory: (o: AcpOptions) => QueryFn;
@@ -404,6 +408,7 @@ export class SdkSessions {
     try {
       this.startQuery(session, body.prompt, body.model, body.effort, false, body.images, body.files);
     } catch (err) {
+      this.clearUpsertTimer(session);
       this.sessions.delete(id);
       deleteImages(id);
       deleteArtifacts(id);
@@ -672,6 +677,13 @@ export class SdkSessions {
   /** Consumes the SDK iterator and broadcasts tree events + throttled summaries. */
   private async consume(session: PageSession, generation: number): Promise<void> {
     session.consuming = true;
+    let errored = false;
+    let crashed = false;
+    const prevOnTake = session.queue.onTake;
+    session.queue.onTake = m => {
+      errored = false;
+      prevOnTake?.(m);
+    };
     try {
       for await (const message of session.query as AsyncIterable<SDKMessage>) {
         if (generation !== session.generation) break; // Session restarted: this stream is obsolete.
@@ -736,6 +748,9 @@ export class SdkSessions {
           void this.commands(session.id).catch(() => {});
         }
         for (const event of applyMessage(session.tree, message)) this.emit(event);
+        if ((message as { type?: string }).type === 'result') {
+          errored = (message as { is_error?: unknown }).is_error === true;
+        }
         if (
           (message as { type?: string }).type === 'result' &&
           session.limitHit &&
@@ -764,32 +779,50 @@ export class SdkSessions {
           this.scheduleUpsert(session);
         }
       }
-      if (generation === session.generation && !session.stopped && !session.limitHit) {
-        for (const event of setStatus(session.tree, 'root', 'done')) this.emit(event);
-        this.flushUpsert(session);
-      } else if (generation === session.generation && !session.stopped && session.limitHit) {
-        // The refused turn already pinned the root to error above: just make sure
-        // the final summary (with limitReached) is broadcast, never "done".
-        this.flushUpsert(session);
-      }
     } catch (err) {
+      crashed = true;
       if (generation === session.generation && !session.stopped) {
         console.error(`Session ${session.id} failed:`, err);
-        for (const event of setStatus(session.tree, 'root', 'error')) this.emit(event);
-        this.flushUpsert(session);
       }
     } finally {
-      session.consuming = false;
-      if (generation === session.generation) session.query = null;
-      if (session.forkOf) {
-        // The init message never arrived: the fork failed. Drop the placeholder
-        // session and its artifacts, and surface the failure to the waiting caller.
-        this.dropForkPlaceholder(session.id);
-        session.forkOf = undefined;
-        deleteArtifacts(session.id);
-        session.forkInit?.reject(new SessionError(500, 'the forked session ended before it reported its new session id'));
-      } else {
-        session.forkInit?.resolve();
+      if (generation === session.generation) {
+        session.consuming = false;
+        session.query = null;
+        session.queue.close();
+        if (session.forkOf) {
+          // The init message never arrived: the fork failed. Drop the placeholder
+          // session and its artifacts, and surface the failure to the waiting caller.
+          this.dropForkPlaceholder(session.id);
+          session.forkOf = undefined;
+          deleteArtifacts(session.id);
+          this.resolvePendingWithoutEmit(session);
+          session.queuedUuids?.clear();
+          session.forkInit?.reject(new SessionError(500, 'the forked session ended before it reported its new session id'));
+        } else {
+          session.forkInit?.resolve();
+          if (this.sessions.has(session.id)) {
+            const rootErrored = crashed || errored || session.tree.nodes.get('root')?.status === 'error';
+            this.unqueue(session);
+            this.denyAllPending(session);
+            const childStatus: 'error' | 'stopped' = session.stopped
+              ? 'stopped'
+              : rootErrored || session.limitHit
+                ? 'error'
+                : 'stopped';
+            this.settleChildNodes(session, childStatus);
+            if (!session.stopped) {
+              if (!session.limitHit) {
+                for (const event of setStatus(session.tree, 'root', rootErrored ? 'error' : 'done')) {
+                  this.emit(event);
+                }
+              }
+              this.flushUpsert(session);
+            }
+          } else {
+            this.resolvePendingWithoutEmit(session);
+            session.queuedUuids?.clear();
+          }
+        }
       }
     }
   }
@@ -842,6 +875,38 @@ export class SdkSessions {
     session.pending.delete(permissionId);
     this.emit({ type: 'permission.resolved', sessionId: session.id, id: permissionId, allow: false });
     entry.resolve({ behavior: 'deny', message: 'Denied in SwarmKit' });
+  }
+
+  /** Denies every pending permission for a session without resuming its nodes. */
+  private denyAllPending(session: PageSession): void {
+    for (const { request } of [...session.pending.values()]) {
+      this.denyPending(session, request.id);
+    }
+  }
+
+  /** Resolves and clears pending entries without broadcasting (when a fork placeholder was already dropped). */
+  private resolvePendingWithoutEmit(session: PageSession): void {
+    for (const entry of session.pending.values()) {
+      entry.resolve({ behavior: 'deny', message: 'Denied in SwarmKit' });
+    }
+    session.pending.clear();
+  }
+
+  /** Settles any non-root nodes still running or waiting when a run ends or stops. */
+  private settleChildNodes(session: PageSession, status: 'error' | 'stopped'): void {
+    for (const node of session.tree.nodes.values()) {
+      if (node.id !== 'root' && (node.status === 'running' || node.status === 'waiting')) {
+        for (const event of setStatus(session.tree, node.id, status)) this.emit(event);
+      }
+    }
+  }
+
+  /** Clears a pending throttled upsert timer without emitting. */
+  private clearUpsertTimer(session: PageSession): void {
+    if (session.upsertThrottle.timer) {
+      clearTimeout(session.upsertThrottle.timer);
+      session.upsertThrottle.timer = null;
+    }
   }
 
   /** Resolves one pending permission; false when the id is unknown (route answers 404). */
@@ -944,18 +1009,20 @@ export class SdkSessions {
     session.abort.abort();
     // Anything still pending is denied here (the abort listener handles results
     // flowing through canUseTool's own signal; this is the fallback path).
-    for (const { request } of [...session.pending.values()]) {
-      this.denyPending(session, request.id);
-    }
+    this.denyAllPending(session);
     // Running subagents and workers end, too; the abort listener above must not put them back to running.
-    for (const node of session.tree.nodes.values()) {
-      if (node.id !== 'root' && (node.status === 'running' || node.status === 'waiting')) {
-        for (const event of setStatus(session.tree, node.id, 'stopped')) this.emit(event);
-      }
-    }
+    this.settleChildNodes(session, 'stopped');
     for (const event of setStatus(session.tree, 'root', 'stopped')) this.emit(event);
     this.flushUpsert(session);
+    session.forkInit?.reject(new SessionError(409, 'Session stopped'));
     return true;
+  }
+
+  /** Stops every owned page session, including fork placeholders hidden from list(). */
+  stopAll(): void {
+    for (const id of [...this.sessions.keys()]) {
+      this.stop(id);
+    }
   }
 
   owns(id: string): boolean {
@@ -972,7 +1039,19 @@ export class SdkSessions {
    * sessions outright and for restarting page sessions when the holder is not one of
    * the dashboard's own SDK processes (see livesessions.ts).
    */
-  async resume(id: string, body: ResumeSessionBody, info: ResumeInfo): Promise<string> {
+  private withInFlight(id: string, fn: () => Promise<string>): Promise<string> {
+    const existing = this.inFlight.get(id);
+    if (existing) return existing;
+    const promise = fn().finally(() => {
+      if (this.inFlight.get(id) === promise) this.inFlight.delete(id);
+    });
+    this.inFlight.set(id, promise);
+    return promise;
+  }
+
+  resume(id: string, body: ResumeSessionBody, info: ResumeInfo): Promise<string> {
+    const inflight = this.inFlight.get(id);
+    if (inflight) return inflight;
     // The HTTP layer already validated the body; keep one guard so direct callers still get a 400.
     let text: string;
     let model: string | undefined;
@@ -987,16 +1066,35 @@ export class SdkSessions {
       model = validResumeModel(body.model);
       effort = validEffort(body.effort);
     } catch (err) {
-      throw new SessionError(400, (err as Error).message);
+      return Promise.reject(new SessionError(400, (err as Error).message));
     }
     // A fork is a plain prompt-text copy: it cannot carry attachments.
     if (body?.fork === true && ((images?.length ?? 0) > 0 || (files?.length ?? 0) > 0)) {
-      throw new SessionError(400, 'a fork cannot carry attachments');
+      return Promise.reject(new SessionError(400, 'a fork cannot carry attachments'));
     }
+    return this.withInFlight(id, () =>
+      this.doResume(id, { text, model, effort, images, files, fork: body?.fork === true }, info),
+    );
+  }
+
+  private async doResume(
+    id: string,
+    parsed: {
+      text: string;
+      model: string | undefined;
+      effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined;
+      images: ImageAttachment[] | undefined;
+      files: FileAttachment[] | undefined;
+      fork: boolean;
+    },
+    info: ResumeInfo,
+  ): Promise<string> {
+    const { text, model, images, files, fork } = parsed;
+    let effort = parsed.effort;
     // Same cwd validation as the start path, plus the agent regex on the stored agent.
     const cwd = await resolveResumeCwd(info?.cwd);
     const existing = this.sessions.get(id);
-    if (body?.fork === true && existing) {
+    if (fork && existing) {
       // A fork is a terminal continue-as-a-copy: a dashboard-owned session has no
       // terminal source to copy — never write to the live one.
       throw new SessionError(409, 'fork is only for terminal sessions; this session already belongs to the dashboard');
@@ -1092,14 +1190,14 @@ export class SdkSessions {
     // A fork (`fork: true`) never touches the source: it continues as a copy under a
     // new session id, so a holder and a fresh transcript are both fine there.
     const holder = await liveHolder(id);
-    if (holder && !body?.fork) throw new SessionError(409, holderMessage(holder.pid));
+    if (holder && !fork) throw new SessionError(409, holderMessage(holder.pid));
     const stillLive =
       info.transcriptMtimeMs !== undefined && Date.now() - info.transcriptMtimeMs < ACTIVE_MS;
-    if (stillLive && !body?.fork) throw new SessionError(409, 'This session is still active in a terminal');
+    if (stillLive && !fork) throw new SessionError(409, 'This session is still active in a terminal');
     if (effort === undefined && isOpusModel(model) && !isOpusModel(priorRoot?.model)) effort = 'high';
     const priorNodes = info.nodes ?? [];
     const title = info.title ?? priorRoot?.description ?? 'Resumed session';
-    const sessionId = body?.fork === true ? randomUUID() : id;
+    const sessionId = fork ? randomUUID() : id;
     const tree = this.rebuildTree(sessionId, priorNodes, title);
     const priorModel = priorRoot?.model && priorRoot.model !== '<synthetic>' ? priorRoot.model : undefined;
     const sessionModel = model ?? priorModel;
@@ -1115,7 +1213,7 @@ export class SdkSessions {
       ...(effort ? { effort } : {}),
       // Terminal adoptions are always Claude Code sessions (non-Claude models refuse above).
       runtime: 'claude',
-      ...(body?.fork === true ? { forkOf: id } : {}),
+      ...(fork ? { forkOf: id } : {}),
       title: firstPromptLine(title),
       startedAt: priorRoot?.startedAt ?? Date.now(),
       updatedAt: Date.now(),
@@ -1136,6 +1234,7 @@ export class SdkSessions {
       this.startQuery(session, text, session.model, effort, true, images, files);
     } catch (err) {
       // Like start(): a half-started fork must not linger as an ownable session.
+      this.clearUpsertTimer(session);
       const wasFork = !!session.forkOf;
       session.forkOf = undefined;
       if (wasFork) this.dropForkPlaceholder(sessionId);
@@ -1218,10 +1317,10 @@ export class SdkSessions {
     // stays set, so one session never starts a second fallback lead.
     session.limitHit = undefined;
     session.limitReached = undefined;
-    session.pending.clear();
+    this.denyAllPending(session);
     this.unqueue(session);
     session.queue = new InputQueue();
-    if (session.upsertThrottle.timer) clearTimeout(session.upsertThrottle.timer);
+    this.clearUpsertTimer(session);
     session.upsertThrottle = { lastSent: 0, timer: null };
     session.updatedAt = Date.now();
   }
@@ -1233,10 +1332,12 @@ export class SdkSessions {
    * cwd/agent/effort/model. Without text no user turn is prepared and the root
    * stays idle; with text it behaves like a resume.
    */
-  async restart(id: string, body: { text?: string }): Promise<string> {
+  restart(id: string, body: { text?: string }): Promise<string> {
+    const inflight = this.inFlight.get(id);
+    if (inflight) return inflight;
     const session = this.sessions.get(id);
-    if (!session) throw new SessionError(404, 'session not found');
-    if (session.runtime !== 'claude') throw new SessionError(400, 'Restart is only for Claude sessions');
+    if (!session) return Promise.reject(new SessionError(404, 'session not found'));
+    if (session.runtime !== 'claude') return Promise.reject(new SessionError(400, 'Restart is only for Claude sessions'));
     // Empty/absent text means "no text"; given text must read like a resume message.
     let text: string | undefined;
     const raw = body?.text;
@@ -1246,9 +1347,13 @@ export class SdkSessions {
       try {
         text = validMessageText(raw, undefined);
       } catch (err) {
-        throw new SessionError(400, (err as Error).message);
+        return Promise.reject(new SessionError(400, (err as Error).message));
       }
     }
+    return this.withInFlight(id, () => this.doRestart(id, session, text));
+  }
+
+  private async doRestart(id: string, session: PageSession, text: string | undefined): Promise<string> {
     // Same fork-protection as resume: a live non-dashboard holder refuses the restart.
     const leftover = await liveHolder(id);
     if (leftover && !DASHBOARD_ENTRYPOINTS.has(leftover.entrypoint ?? '')) {
@@ -1385,28 +1490,36 @@ export class SdkSessions {
    * terminal-only commands are not filtered out; the first page session's list replaces it.
    */
   async primeCommands(cwd: string): Promise<void> {
-    if (this.commandCache.get('claude', cwd).length > 0) return;
-    const abort = new AbortController();
-    const queue = new InputQueue();
-    const q = this.queryFn({
-      prompt: queue,
-      options: { cwd, abortController: abort, settingSources: isProjectTrusted(cwd) ? ['user', 'project', 'local'] : ['user'], permissionMode: 'default' },
-    });
-    // Drain the stream so the SDK's reader never blocks; it ends when aborted.
-    void (async () => {
+    if (this.commandCache.has('claude', cwd)) return;
+    const inflight = this.priming.get(cwd);
+    if (inflight) return inflight;
+    const run = (async () => {
+      const abort = new AbortController();
+      const queue = new InputQueue();
+      const q = this.queryFn({
+        prompt: queue,
+        options: { cwd, abortController: abort, settingSources: isProjectTrusted(cwd) ? ['user', 'project', 'local'] : ['user'], permissionMode: 'default' },
+      });
+      // Drain the stream so the SDK's reader never blocks; it ends when aborted.
+      void (async () => {
+        try {
+          for await (const _ of q) void _;
+        } catch {
+          // aborted
+        }
+      })();
       try {
-        for await (const _ of q) void _;
-      } catch {
-        // aborted
+        const live = await this.liveCommands({ query: q } as unknown as PageSession);
+        if (live.length > 0 && !this.commandCache.has('claude', cwd)) this.commandCache.set('claude', cwd, live);
+      } finally {
+        queue.close();
+        abort.abort();
       }
-    })();
-    try {
-      const live = await this.liveCommands({ query: q } as unknown as PageSession);
-      if (live.length > 0 && !this.commandCache.has('claude', cwd)) this.commandCache.set('claude', cwd, live);
-    } finally {
-      queue.close();
-      abort.abort();
-    }
+    })().finally(() => {
+      if (this.priming.get(cwd) === run) this.priming.delete(cwd);
+    });
+    this.priming.set(cwd, run);
+    return run;
   }
 
   private async liveCommands(session: PageSession): Promise<SlashCommandInfo[]> {
@@ -1468,9 +1581,11 @@ export class SdkSessions {
 
   /** Drops a fork placeholder from the session map and broadcasts session.removed once. */
   private dropForkPlaceholder(id: string): void {
-    if (this.sessions.delete(id)) {
-      this.emit({ type: 'session.removed', sessionId: id });
-    }
+    const session = this.sessions.get(id);
+    if (!session) return;
+    this.clearUpsertTimer(session);
+    this.sessions.delete(id);
+    this.emit({ type: 'session.removed', sessionId: id });
   }
 
   list(): SessionSummary[] {
@@ -1559,10 +1674,7 @@ export class SdkSessions {
   /** Always sends one final session.upsert (after done/error/stopped); silent for an un-adopted fork. */
   private flushUpsert(session: PageSession): void {
     if (session.forkOf) return;
-    if (session.upsertThrottle.timer) {
-      clearTimeout(session.upsertThrottle.timer);
-      session.upsertThrottle.timer = null;
-    }
+    this.clearUpsertTimer(session);
     session.updatedAt = Date.now();
     this.emit({ type: 'session.upsert', session: this.summarize(session) });
   }
@@ -1617,7 +1729,7 @@ export class SdkSessions {
     capFloorMs: number = 0,
   ): void {
     const finished = (session: PageSession): boolean => {
-      if (session.consuming) return false;
+      if (session.consuming || this.inFlight.has(session.id)) return false;
       if (session.stopped) return true;
       const status = session.tree.nodes.get('root')?.status;
       return status === 'done' || status === 'error' || status === 'stopped';
@@ -1638,6 +1750,7 @@ export class SdkSessions {
 
   /** Deletes one evicted session and tells the clients (removed, or adopted by the watcher). */
   private dropSession(id: string, session: PageSession): void {
+    this.clearUpsertTimer(session);
     if (session.hookSecret) this.bridge.unregister(session.hookSecret);
     if (!this.sessions.delete(id)) return;
     deleteImages(id);
