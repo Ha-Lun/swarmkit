@@ -783,6 +783,7 @@ describe('agy limits', () => {
     expect(report.agy.windows).toEqual([]);
     expect(report.agy.limits).toHaveLength(4);
     expect(report.agy.error).toBeUndefined();
+    expect((report.agy as { limitsError?: string }).limitsError).toBeUndefined();
   });
 
   it('passes limitsError through when task dir is missing and limits fail', async () => {

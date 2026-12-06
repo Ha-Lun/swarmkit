@@ -5,7 +5,7 @@
 //    "entrypoint":"cli","status":"busy","updatedAt":1792758047062,...}
 // Resuming a session that such a process still owns would fork it: a second process
 // appending to the same transcript. This file answers "who holds this session id".
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { claudeConfigDir } from './paths.ts';
@@ -37,33 +37,61 @@ const BULK_TTL_MS = 2_000;
 const MAX_BULK_CACHE = 8;
 const bulkCache = new Map<string, { at: number; dirMtime: number; holders: Map<string, LiveHolder> }>();
 
-function killAlive(pid: number): boolean {
+export interface DefaultAliveDeps {
+  readCmdline?: (file: string) => string;
+  hasProc?: () => boolean;
+  kill?: (pid: number, sig: 0) => void;
+}
+
+function killAlive(pid: number, kill: (pid: number, sig: 0) => void = process.kill): boolean {
   try {
-    process.kill(pid, 0);
+    kill(pid, 0);
     return true;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 
+function isClaudeCmdline(raw: string): boolean {
+  const args = raw.split('\0');
+  const a0 = args[0] ?? '';
+  if (a0.length > 0) {
+    if (path.basename(a0).startsWith('claude')) return true;
+    const dir1 = path.dirname(a0);
+    const dir2 = path.dirname(dir1);
+    if (path.basename(dir1) === 'versions' && path.basename(dir2) === 'claude') return true;
+  }
+  for (const arg of args.slice(1)) {
+    if (!arg) continue;
+    const base = path.basename(arg);
+    if (base === 'claude') return true;
+    if (base === 'cli.js' && path.basename(path.dirname(arg)) === 'claude-code') return true;
+  }
+  return false;
+}
+
 /**
  * Default liveness probe: when `/proc/<pid>/cmdline` is readable, the process must
- * be a Claude Code process (`basename(argv[0])` contains `'claude'`, or a later arg
- * contains `'/claude'` or ends in `'claude'`). When `/proc` is unavailable, falls
- * back to signal 0 (EPERM counts as alive; ESRCH means the process is gone).
+ * be a Claude Code process (basename of argv[0] is/starts with `'claude'` or native
+ * `.../claude/versions/<ver>`, or a later arg has basename `'claude'` or
+ * `.../claude-code/cli.js`). EACCES/ENOENT on `/proc/<pid>/cmdline` returns false
+ * when `/proc` exists; only when `/proc` is absent (non-Linux) does it fall back to
+ * signal 0 (EPERM counts as alive; ESRCH means the process is gone).
  */
-export function defaultIsAlive(pid: number): boolean {
+export function defaultIsAlive(pid: number, deps?: DefaultAliveDeps): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
+  const read = deps?.readCmdline ?? ((file: string) => readFileSync(file, 'utf8'));
   let raw: string;
   try {
-    raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
-  } catch {
-    return killAlive(pid);
+    raw = read(`/proc/${pid}/cmdline`);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EACCES' || code === 'EPERM') return false;
+    const procPresent = deps?.hasProc ? deps.hasProc() : existsSync('/proc');
+    if (procPresent) return false;
+    return killAlive(pid, deps?.kill);
   }
-  const args = raw.split('\0');
-  const argv0 = args[0] ? path.basename(args[0]) : '';
-  if (argv0.includes('claude')) return true;
-  return args.slice(1).some((arg) => arg.includes('/claude') || arg.endsWith('claude'));
+  return isClaudeCmdline(raw);
 }
 
 /** First parsed JSON object of a sessions-dir file, or undefined for anything else. */

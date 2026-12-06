@@ -482,6 +482,51 @@ describe('createLimitHandler', () => {
     expect(resolved).toEqual([{ id: 'old', fallback: null }]);
     expect(notified).toEqual([{ oldId: 'old', title: 'Old title', resetsAt: null, fallback: null }]);
   });
+
+  it('deduplicates concurrent limit hits and already-handled sessions', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const session: HandoffSession & { status: 'error'; limitReached: LimitReached } = {
+      ...handoffSession(),
+      status: 'error',
+      limitReached: { window: 'five_hour', resetsAt: null, fallback: null },
+    };
+    const started: unknown[] = [];
+    const resolved: unknown[] = [];
+    const notified: unknown[] = [];
+    const sdk: LimitSdk = {
+      get: (id) => (id === 'old' ? session : undefined),
+      start: (opts) => {
+        started.push(opts);
+        return 'new-id';
+      },
+      resolveLimit: (id, fb) => {
+        resolved.push({ id, fb });
+        session.limitReached = { ...session.limitReached, fallback: fb };
+      },
+    };
+    const handler = createLimitHandler({
+      sdk,
+      getLaneLimits: async () => {
+        await gate;
+        return { agy: agyPart(agyLimits([10])), opencode: opencodePart(goLimits([5])) };
+      },
+      runtimesStatus: () => runtimes(true, true),
+      notifyLimit: (args) => { notified.push(args); },
+    });
+
+    const p1 = handler('old', limitInfo);
+    const p2 = handler('old', limitInfo);
+    release();
+    await Promise.all([p1, p2]);
+    expect(started).toHaveLength(1);
+    expect(resolved).toHaveLength(1);
+    expect(notified).toHaveLength(1);
+
+    // Sequential call after limitReached already has a fallback also does nothing.
+    await handler('old', limitInfo);
+    expect(started).toHaveLength(1);
+  });
 });
 
 describe('lane limits', () => {

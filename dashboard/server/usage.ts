@@ -929,12 +929,14 @@ async function collectAgy(o: UsageOptions): Promise<AgyUsage> {
     return out;
   }
   if (limitsRes.limits) {
-    return {
+    const out: AgyUsage & { limitsError?: string } = {
       available: true,
       asOf: new Date(nowMs(o)).toISOString(),
       windows: [],
       limits: limitsRes.limits,
+      ...(limitsRes.error ? { limitsError: limitsRes.error } : {}),
     };
+    return out;
   }
   const out: AgyUsage & { limitsError?: string } = {
     ...scan,

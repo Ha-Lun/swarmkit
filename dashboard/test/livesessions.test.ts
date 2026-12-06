@@ -66,26 +66,62 @@ describe('defaultIsAlive', () => {
     expect(defaultIsAlive(process.pid)).toBe(false);
   });
 
-  it('checks /proc/<pid>/cmdline argv[0] basename and later argv entries', async () => {
+  it('checks /proc/<pid>/cmdline argv[0] and later argv basenames', async () => {
     expect(defaultIsAlive(claudePid)).toBe(true);
     expect(defaultIsAlive(await spawnProc([], 'claude'))).toBe(true);
-    expect(defaultIsAlive(await spawnProc(['my-claude']))).toBe(true);
     expect(defaultIsAlive(await spawnProc([], '/tmp/claude/other'))).toBe(false);
     expect(defaultIsAlive(await spawnProc(['notes-about-claude.md']))).toBe(false);
+
+    const aliveWith = (raw: string) => defaultIsAlive(123, { readCmdline: () => raw });
+    expect(aliveWith('claude\0')).toBe(true);
+    expect(aliveWith('/usr/bin/claude\0--resume\0x\0')).toBe(true);
+    expect(aliveWith('node\0/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js\0')).toBe(true);
+    expect(aliveWith('/home/u/.local/share/claude/versions/2.1.0\0')).toBe(true);
+
+    expect(aliveWith('vim\0/home/u/claude-notes.md\0')).toBe(false);
+    expect(aliveWith('vim\0/repo/.claude/settings.json\0')).toBe(false);
+    expect(aliveWith('node\0server/claude-proxy.js\0')).toBe(false);
   });
 
-  it('falls back to process.kill(pid, 0) when /proc is unavailable (EPERM -> alive, ESRCH -> dead)', () => {
-    const fakePid = 999_999_999;
-    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
-      throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
-    });
-    expect(defaultIsAlive(fakePid)).toBe(true);
-    expect(killSpy).toHaveBeenCalledWith(fakePid, 0);
+  it('returns false on EACCES or ENOENT when /proc exists, and falls back to kill(0) only without /proc', () => {
+    const kill = vi.fn();
+    expect(
+      defaultIsAlive(123, {
+        readCmdline: () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); },
+        hasProc: () => false,
+        kill,
+      }),
+    ).toBe(false);
+    expect(kill).not.toHaveBeenCalled();
 
-    killSpy.mockImplementation(() => {
-      throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
-    });
-    expect(defaultIsAlive(fakePid)).toBe(false);
+    expect(
+      defaultIsAlive(123, {
+        readCmdline: () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); },
+        hasProc: () => true,
+        kill,
+      }),
+    ).toBe(false);
+    expect(kill).not.toHaveBeenCalled();
+
+    // Non-Linux (/proc absent): falls back to kill(pid, 0) where EPERM counts as alive.
+    kill.mockImplementationOnce(() => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); });
+    expect(
+      defaultIsAlive(123, {
+        readCmdline: () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); },
+        hasProc: () => false,
+        kill,
+      }),
+    ).toBe(true);
+    expect(kill).toHaveBeenCalledWith(123, 0);
+
+    kill.mockImplementationOnce(() => { throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' }); });
+    expect(
+      defaultIsAlive(123, {
+        readCmdline: () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); },
+        hasProc: () => false,
+        kill,
+      }),
+    ).toBe(false);
   });
 });
 
