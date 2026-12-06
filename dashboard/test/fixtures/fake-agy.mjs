@@ -68,6 +68,28 @@ if (prompt === 'hang') {
       usage: { input_tokens: 10, output_tokens: 5, thinking_tokens: 0, cache_read_tokens: 2, total_tokens: 15 },
     },
   });
+} else if (prompt === 'split-utf8') {
+  emit({ event: 'init', conversation_id: id, init: { cwd: process.cwd(), tools: [], permission_mode: 'skip' } });
+  const line = `${JSON.stringify({
+    event: 'step_update',
+    step_update: { conversation_id: id, step_index: 0, state: 'ACTIVE', step_type: 'agent_response', text_delta: '🚀 中 →' },
+  })}\n`;
+  const buf = Buffer.from(line, 'utf8');
+  const splitAt = buf.indexOf(0xf0) + 2;
+  process.stdout.write(buf.subarray(0, splitAt));
+  setTimeout(() => {
+    process.stdout.write(buf.subarray(splitAt));
+    emit({ event: 'step_update', step_update: { conversation_id: id, step_index: 0, state: 'DONE', step_type: 'agent_response' } });
+    emit({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', response: 'ok', num_turns: 1 } });
+  }, 20);
+} else if (prompt === 'usage-after-flush') {
+  const toolParams = { CommandLine: 'echo hi', toolSummary: 'say hi' };
+  emit({ event: 'init', conversation_id: id, init: { cwd: process.cwd(), tools: ['run_command'], permission_mode: 'skip' } });
+  emit({ event: 'step_update', step_update: { conversation_id: id, step_index: 0, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'before tool' } });
+  emit({ event: 'step_update', step_update: { conversation_id: id, step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: toolParams } } });
+  emit({ event: 'step_update', step_update: { conversation_id: id, step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: toolParams } } });
+  emit({ event: 'step_update', step_update: { conversation_id: id, step_index: 0, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 12, output_tokens: 7, cache_read_tokens: 3 } } });
+  emit({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', response: 'ok', num_turns: 1 } });
 } else {
   const toolParams = { CommandLine: 'echo hi', WaitMsBeforeAsync: 1000, toolSummary: 'say hi' };
   emit({ event: 'init', conversation_id: id, init: { cwd: process.cwd(), tools: ['run_command'], permission_mode: 'skip' } });

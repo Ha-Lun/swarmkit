@@ -209,6 +209,52 @@ describe('agy query', () => {
     expect(results).toHaveLength(2);
     expect(String(results[0]!.result)).toContain('model=agy-model-a');
     expect(String(results[1]!.result)).toContain('model=agy-model-b');
+    const r1Idx = msgs.findIndex(m => typeOf(m) === 'result');
+    const turn1Assistants = msgs.slice(0, r1Idx).filter(m => typeOf(m) === 'assistant');
+    const turn2Assistants = msgs.slice(r1Idx + 1).filter(m => typeOf(m) === 'assistant');
+    expect(turn1Assistants.length).toBeGreaterThan(0);
+    expect(turn2Assistants.length).toBeGreaterThan(0);
+    expect(turn1Assistants.every(m => (anyOf(m).message as Record<string, unknown>).model === 'agy-model-a')).toBe(true);
+    expect(turn2Assistants.every(m => (anyOf(m).message as Record<string, unknown>).model === 'agy-model-b')).toBe(true);
+  });
+
+  it('decodes multi-byte UTF-8 characters split across stdout chunks', async () => {
+    const msgs = await collect('split-utf8', queryOpts(), { commandPrefix: prefix() });
+    const texts = msgs
+      .filter(m => typeOf(m) === 'assistant')
+      .flatMap(m => ((anyOf(m).message as Record<string, unknown>).content ?? []) as Record<string, unknown>[])
+      .filter(b => b.type === 'text')
+      .map(b => b.text);
+    expect(texts).toContain('🚀 中 →');
+  });
+
+  it('emits usage on DONE even after a tool step flushed pending text', async () => {
+    const msgs = await collect('usage-after-flush', queryOpts(), { commandPrefix: prefix() });
+    const withUsage = msgs
+      .filter(m => typeOf(m) === 'assistant')
+      .map(m => anyOf(m).message as Record<string, unknown>)
+      .find(m => m.usage !== undefined);
+    expect(withUsage?.usage).toEqual({ input_tokens: 12, output_tokens: 7, cache_read_input_tokens: 3 });
+  });
+
+  it('ends the generator when a turn fails before any convId was received', async () => {
+    let pulled = 0;
+    const stream: AsyncIterable<SDKUserMessage> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<SDKUserMessage>> {
+            if (pulled++ === 0) return Promise.resolve({ value: userMsg('crash'), done: false });
+            return new Promise<IteratorResult<SDKUserMessage>>(() => {});
+          },
+        };
+      },
+    };
+    const msgs = await Promise.race([
+      collect(stream, queryOpts(), { commandPrefix: prefix() }),
+      sleep(5000).then(() => { throw new Error('generator hung after turn failure without convId'); }),
+    ]);
+    expect(msgs.map(typeOf)).toEqual(['system', 'result']);
+    expect(anyOf(msgs[1]!)).toMatchObject({ subtype: 'error_during_execution', is_error: true });
   });
 });
 

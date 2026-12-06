@@ -1,6 +1,9 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { applyMessage, createTree, ownerOf, setStatus } from '../server/model/reducer.ts';
 import { estimateCost } from '../server/model/pricing.ts';
+import { pollWorkers } from '../server/model/workers.ts';
 import type { AgentNode, ServerEvent } from '../src/shared/types.ts';
 
 function fixtureUrl(name: string): URL {
@@ -720,6 +723,71 @@ describe('reducer: worker resume', () => {
     expect(events.filter((e) => e.type === 'node.upsert' && (e as { node: { id: string } }).node.id === 'toolu_w1')).toEqual([]);
     expect(tree.nodes.get('toolu_w1')!.status).toBe('running');
   });
+
+  it('resets startedAt and clears worker.ok/stoppedBy so an old result.json does not settle the resumed run', async () => {
+    const t0 = Date.now() - 60_000;
+    const oldMtime = new Date(t0 + 1_000);
+    const tree = createTree('res-stale', { startedAt: t0 - 1_000 });
+    applyMessage(tree, {
+      type: 'assistant',
+      uuid: 'a1',
+      timestamp: t0,
+      message: {
+        id: 'msg_start',
+        model: 'claude-opus-4-5',
+        content: [{
+          type: 'tool_use',
+          id: 'toolu_w1',
+          name: 'Bash',
+          input: { command: "agy-task start fleet-core <<'EOF'\nwork\nEOF", description: 'Start worker' },
+        }],
+      },
+    });
+    const worker = tree.nodes.get('toolu_w1')!;
+    const dir = await mkdtemp(join(tmpdir(), 'fleet-resume-stale-'));
+    const oldAgy = process.env.AGY_TASK_DIR;
+    process.env.AGY_TASK_DIR = dir;
+    try {
+      const resultFile = join(dir, 'repo-x', 'fleet-core', 'result.json');
+      await mkdir(join(dir, 'repo-x', 'fleet-core'), { recursive: true });
+      await writeFile(resultFile, JSON.stringify({ ok: false, stopped_by: 'timeout', response: 'stale result' }));
+      await utimes(resultFile, oldMtime, oldMtime);
+
+      await pollWorkers(tree);
+      expect(worker.status).toBe('error');
+      expect(worker.worker!.ok).toBe(false);
+      expect(worker.worker!.stoppedBy).toBe('timeout');
+
+      const resumedAt = Date.now();
+      applyMessage(tree, {
+        type: 'assistant',
+        uuid: 'a2',
+        timestamp: resumedAt,
+        message: {
+          id: 'msg_resume',
+          model: 'claude-opus-4-5',
+          content: [{
+            type: 'tool_use',
+            id: 'toolu_r1',
+            name: 'Bash',
+            input: { command: 'agy-task resume fleet-core', description: 'Resume worker' },
+          }],
+        },
+      });
+      expect(worker.status).toBe('running');
+      expect(worker.endedAt).toBeUndefined();
+      expect(worker.startedAt).toBe(resumedAt);
+      expect(worker.worker!.ok).toBeUndefined();
+      expect(worker.worker!.stoppedBy).toBeUndefined();
+
+      expect(await pollWorkers(tree)).toEqual([]);
+      expect(worker.status).toBe('running');
+    } finally {
+      if (oldAgy === undefined) delete process.env.AGY_TASK_DIR;
+      else process.env.AGY_TASK_DIR = oldAgy;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('reducer: array user content', () => {
@@ -988,5 +1056,81 @@ describe('reducer: lastTool', () => {
     applyMessage(tree, result('All finished.'));
     expect(tree.nodes.get('root')!.lastTool).toBeUndefined();
     expect(tree.nodes.get('root')!.lastActivity).toBe('All finished.');
+  });
+});
+
+describe('reducer: result usage fallback and bounded toolOwner', () => {
+  it('records usage from result when no assistant message recorded it, without double-counting', () => {
+    const tree = createTree('ru1', { startedAt: 1_700_000_000_000 });
+    applyMessage(tree, { type: 'system', subtype: 'init', model: 'claude-sonnet-4-5', session_id: 'ru1' });
+
+    applyMessage(tree, {
+      type: 'assistant',
+      uuid: 'a1',
+      message: { id: 'msg_1', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: 'hi' }] },
+    });
+    applyMessage(tree, {
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: 'hi',
+      usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 },
+    });
+    const root = tree.nodes.get('root')!;
+    expect(root.tokens).toEqual({ input: 100, output: 20, cacheRead: 10, cacheWrite: 5 });
+    expect(root.costUsd).toBeGreaterThan(0);
+
+    applyMessage(tree, {
+      type: 'assistant',
+      uuid: 'a2',
+      message: {
+        id: 'msg_2',
+        model: 'claude-sonnet-4-5',
+        content: [{ type: 'text', text: 'again' }],
+        usage: { input_tokens: 50, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    });
+    applyMessage(tree, {
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: 'again',
+      usage: { input_tokens: 50, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    });
+    expect(root.tokens).toEqual({ input: 150, output: 30, cacheRead: 10, cacheWrite: 5 });
+
+    applyMessage(tree, {
+      type: 'assistant',
+      uuid: 'a3',
+      message: { id: 'msg_3', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: 'third' }] },
+    });
+    applyMessage(tree, {
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: 'third',
+      total_cost_usd: 1.25,
+      usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    });
+    expect(root.tokens).toEqual({ input: 160, output: 35, cacheRead: 10, cacheWrite: 5 });
+    expect(root.costUsd).toBe(1.25);
+  });
+
+  it('bounds toolOwner to MAX_DEDUPE (5000) entries', () => {
+    const tree = createTree('cap1', { startedAt: 1_700_000_000_000 });
+    for (let i = 0; i < 5005; i++) {
+      applyMessage(tree, {
+        type: 'assistant',
+        uuid: `a_${i}`,
+        message: {
+          id: `msg_${i}`,
+          model: 'claude-opus-4-5',
+          content: [{ type: 'tool_use', id: `toolu_${i}`, name: 'Read', input: { file_path: `/f/${i}` } }],
+        },
+      });
+    }
+    expect(tree.toolOwner.size).toBe(5000);
+    expect(tree.toolOwner.has('toolu_0')).toBe(false);
+    expect(tree.toolOwner.has('toolu_5004')).toBe(true);
   });
 });

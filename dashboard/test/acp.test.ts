@@ -299,7 +299,7 @@ describe('acp runtime', () => {
       const last = rest.at(-1) as unknown as Rec;
       expect(last.type).toBe('result');
       expect(last.subtype).toBe('error_during_execution');
-      expect(last.is_error).toBe(false);
+      expect(last.is_error).toBe(true);
       expect(readRecord(recordFile).some(e => e.method === 'session/cancel')).toBe(true);
     } finally {
       abort.abort();
@@ -474,6 +474,99 @@ describe('acp runtime', () => {
       e => e.method === 'session/set_config_option' && JSON.stringify(e.params).includes('custom-model-2'),
     );
     expect(switches.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('clears the per-turn tools map so reused toolCallIds still emit in later turns', async () => {
+    const recordFile = makeRecord();
+    const { options, abort } = sdkOpts(allowUse([]), { sessionId: 'dash-reuse' });
+    async function* prompts(): AsyncGenerator<SDKUserMessage> {
+      for (const text of ['reuse-tool-id', 'reuse-tool-id']) {
+        yield { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, session_id: 'dash-reuse' };
+      }
+    }
+    const messages = await collectAll(createAcpQuery(acpOpts(recordFile)), prompts(), options, abort);
+    const toolUses = messages.flatMap(blocksOf).filter(b => b.type === 'tool_use');
+    const toolResults = messages.flatMap(blocksOf).filter(b => b.type === 'tool_result');
+    expect(toolUses.map(b => b.id)).toEqual(['tc_reused', 'tc_reused']);
+    expect(toolResults.map(b => b.tool_use_id)).toEqual(['tc_reused', 'tc_reused']);
+  });
+
+  it('decodes multi-byte UTF-8 characters split across stdout chunks', async () => {
+    const recordFile = makeRecord();
+    const { options, abort } = sdkOpts(allowUse([]));
+    const messages = await collectAll(createAcpQuery(acpOpts(recordFile)), 'split-utf8', options, abort);
+    const texts = messages.flatMap(blocksOf).filter(b => b.type === 'text').map(b => b.text as string);
+    expect(texts).toContain('🚀 中 →');
+  });
+
+  it('drains stdout after exit before treating the session as dead', async () => {
+    const { EventEmitter } = await import('node:events');
+    const stdout = new EventEmitter();
+    const stderr = Object.assign(new EventEmitter(), { resume: () => {} });
+    const proc = Object.assign(new EventEmitter(), {
+      stdin: {
+        writable: true,
+        write(chunk: string) {
+          const msg = JSON.parse(chunk.trim()) as Rec;
+          if (msg.method === 'initialize') {
+            stdout.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`));
+          } else if (msg.method === 'session/new') {
+            stdout.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'ses_drain' } })}\n`));
+          } else if (msg.method === 'session/prompt') {
+            proc.exitCode = 0;
+            proc.emit('exit', 0, null);
+            setTimeout(() => {
+              stdout.emit(
+                'data',
+                Buffer.from(
+                  `${JSON.stringify({
+                    jsonrpc: '2.0',
+                    method: 'session/update',
+                    params: {
+                      sessionId: 'ses_drain',
+                      update: { sessionUpdate: 'agent_message_chunk', messageId: 'm_drain', content: { type: 'text', text: 'drained ok' } },
+                    },
+                  })}\n`,
+                ),
+              );
+              stdout.emit(
+                'data',
+                Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'finished', usage: { inputTokens: 2, outputTokens: 3, cachedReadTokens: 0 } } })}\n`),
+              );
+              proc.emit('close', 0, null);
+            }, 20);
+          }
+          return true;
+        },
+        end() {},
+      },
+      stdout,
+      stderr,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: () => true,
+    });
+
+    vi.resetModules();
+    vi.doMock('node:child_process', async importOriginal => {
+      const actual = await importOriginal<typeof import('node:child_process')>();
+      return { ...actual, spawn: () => proc as unknown as ReturnType<typeof actual.spawn> };
+    });
+    try {
+      const { createAcpQuery: createMockedAcpQuery } = await import('../server/runtimes/acp.ts');
+      const { options, abort } = sdkOpts(allowUse([]));
+      const messages = await collectAll(createMockedAcpQuery({ command: ['fake-opencode'] }), 'hi', options, abort);
+      const texts = messages.flatMap(blocksOf).filter(b => b.type === 'text');
+      expect(texts.some(b => b.text === 'drained ok')).toBe(true);
+      const last = messages.at(-1) as unknown as Rec;
+      expect(last.type).toBe('result');
+      expect(last.subtype).toBe('success');
+      expect(last.is_error).toBe(false);
+      expect(last.result).toBe('drained ok');
+    } finally {
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+    }
   });
 });
 

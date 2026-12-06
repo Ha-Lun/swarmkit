@@ -79,6 +79,42 @@ function handlePrompt(id, params) {
     process.stdout.write(line, () => process.exit(0));
     return;
   }
+  if (text === 'split-utf8') {
+    const payload = `${JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', messageId: 'm_utf8', content: { type: 'text', text: '🚀 中 →' } } },
+    })}\n`;
+    const buf = Buffer.from(payload, 'utf8');
+    const splitAt = buf.indexOf(0xf0) + 2;
+    process.stdout.write(buf.subarray(0, splitAt));
+    setTimeout(() => {
+      process.stdout.write(buf.subarray(splitAt));
+      reply(id, { stopReason: 'finished', usage: { inputTokens: 1, outputTokens: 1, cachedReadTokens: 0 } });
+    }, 20);
+    return;
+  }
+  if (text === 'reuse-tool-id') {
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc_reused',
+      name: 'read',
+      title: 'read file',
+      kind: 'read',
+      status: 'in_progress',
+      rawInput: { file_path: 'a.txt' },
+    });
+    update(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc_reused',
+      kind: 'read',
+      status: 'completed',
+      rawInput: { file_path: 'a.txt' },
+      content: [{ type: 'text', text: 'ok' }],
+    });
+    reply(id, { stopReason: 'finished', usage: { inputTokens: 1, outputTokens: 1, cachedReadTokens: 0 } });
+    return;
+  }
   if (text === 'echo-env') {
     update(sessionId, {
       sessionUpdate: 'agent_message_chunk',

@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import type { Options, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { QueryFn } from '../sdk/sessions.ts';
 import type { SlashCommandInfo } from '../../src/shared/types.ts';
@@ -266,10 +267,9 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
       return env;
     };
 
-    const argsFor = (text: string, conv: string | undefined): string[] => {
+    const argsFor = (text: string, conv: string | undefined, cliModel: string | undefined): string[] => {
       const args = ['-p', text, '--output-format', 'stream-json', '--agent', opts.agent ?? 'lead-dev-hybrid'];
-      const turnModel = opts.currentModel?.() ?? opts.model;
-      if (turnModel) args.push('--model', turnModel);
+      if (cliModel) args.push('--model', cliModel);
       // no --effort: Gemini 4 model ids carry it (gemini-4-hydrogen-xhigh), a second one would conflict
       if (conv) args.push('--conversation', conv);
       const imagesDir = opts.imagesDir?.();
@@ -317,9 +317,11 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
           if (signal) signal.addEventListener('abort', onAbort, { once: true });
         });
       };
+      const cliModel = opts.currentModel?.() ?? opts.model;
+      const turnModel = cliModel ?? options?.model;
       let child: ChildProcess;
       try {
-        child = spawn(file, [...pre, ...argsFor(text, convId)], { cwd, env: envFor() });
+        child = spawn(file, [...pre, ...argsFor(text, convId, cliModel)], { cwd, env: envFor() });
       } catch (err) {
         yield errorResult((err as Error)?.message ?? 'agy failed to start');
         return;
@@ -339,7 +341,7 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
         }
         const p = pending;
         pending = null;
-        const msg: Raw = { id: p.id, role: 'assistant', model, content: [{ type: 'text', text: p.text }] };
+        const msg: Raw = { id: p.id, role: 'assistant', model: turnModel, content: [{ type: 'text', text: p.text }] };
         if (p.usage) msg.usage = p.usage;
         push(asMsg({ type: 'assistant', parent_tool_use_id: null, session_id: sessionId, message: msg }));
       };
@@ -372,7 +374,19 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
               pending.text += delta;
             }
             const u = mapUsage(su.usage);
-            if (u && pending && pending.idx === idx) pending.usage = u;
+            if (u) {
+              if (pending && pending.idx === idx) {
+                pending.usage = u;
+              } else if (su.state === 'DONE' || su.state === 'ERROR') {
+                if (pending) flushText();
+                push(asMsg({
+                  type: 'assistant',
+                  parent_tool_use_id: null,
+                  session_id: sessionId,
+                  message: { id: toolId(cid, idx), role: 'assistant', model: turnModel, content: [], usage: u },
+                }));
+              }
+            }
             if (su.state === 'DONE' || su.state === 'ERROR') flushText();
             return;
           }
@@ -390,7 +404,7 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
                   type: 'assistant',
                   parent_tool_use_id: null,
                   session_id: sessionId,
-                  message: { id, role: 'assistant', model, content: [{ type: 'tool_use', id, name: mapped.name, input: mapped.input }] },
+                  message: { id, role: 'assistant', model: turnModel, content: [{ type: 'tool_use', id, name: mapped.name, input: mapped.input }] },
                 }));
               }
               return;
@@ -403,7 +417,7 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
                   type: 'assistant',
                   parent_tool_use_id: null,
                   session_id: sessionId,
-                  message: { id, role: 'assistant', model, content: [{ type: 'tool_use', id, name: mapped.name, input: mapped.input }] },
+                  message: { id, role: 'assistant', model: turnModel, content: [{ type: 'tool_use', id, name: mapped.name, input: mapped.input }] },
                 }));
               }
               if (finishedTools.has(idx)) return;
@@ -436,7 +450,7 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
               type: 'assistant',
               parent_tool_use_id: null,
               session_id: sessionId,
-              message: { id: `${cid ?? convId ?? 'agy'}:denied`, role: 'assistant', model, content: [{ type: 'text', text: `Denied: ${names.join(', ')}` }] },
+              message: { id: `${cid ?? convId ?? 'agy'}:denied`, role: 'assistant', model: turnModel, content: [{ type: 'text', text: `Denied: ${names.join(', ')}` }] },
             }));
           }
           const msg: Raw = {
@@ -460,6 +474,7 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
         clearKillTimer();
         proc = null;
         closed = true;
+        buf += decoder.end();
         if (buf.trim()) handleLine(buf);
         if (aborted || signal?.aborted) {
           outbox.length = 0;
@@ -471,9 +486,10 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
         else poke();
       };
 
+      const decoder = new StringDecoder('utf8');
       let buf = '';
       child.stdout?.on('data', (chunk: Buffer) => {
-        buf += chunk.toString('utf8');
+        buf += decoder.write(chunk);
         let i: number;
         while ((i = buf.indexOf('\n')) >= 0) {
           const line = buf.slice(0, i);
@@ -540,8 +556,15 @@ export function createAgyQuery(opts: AgyOptions): QueryFn {
         const text = userText(r.value);
         if (!text) continue;
         if (aborted || signal?.aborted) return;
-        for await (const m of runTurn(text)) yield m;
+        let turnFailed = false;
+        for await (const m of runTurn(text)) {
+          if ((m as { type?: string; is_error?: boolean }).type === 'result' && (m as { is_error?: boolean }).is_error === true) {
+            turnFailed = true;
+          }
+          yield m;
+        }
         if (aborted || signal?.aborted) return;
+        if (turnFailed && !convId) return;
       }
     }
 
