@@ -363,6 +363,10 @@ describe('crossSiteFetch', () => {
     expect(crossSiteFetch(req({ 'sec-fetch-site': 'none' }))).toBe(false);
     expect(crossSiteFetch(req({ 'sec-fetch-site': 'same-origin' }))).toBe(false);
     expect(crossSiteFetch(req({}))).toBe(false);
+    // A user-activated click from another site is allowed; an <img> or script fetch is not.
+    expect(crossSiteFetch(req({ 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-user': '?1' }))).toBe(false);
+    expect(crossSiteFetch(req({ 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors' }))).toBe(true);
+    expect(crossSiteFetch(req({ 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' }))).toBe(true);
   });
 });
 

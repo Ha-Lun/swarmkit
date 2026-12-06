@@ -207,7 +207,10 @@ export function ownerAllows(req: IncomingMessage, owner: string | undefined): bo
  */
 export function crossSiteFetch(req: IncomingMessage): boolean {
   const site = req.headers['sec-fetch-site'];
-  return site === 'cross-site' || site === 'same-site';
+  if (site !== 'cross-site' && site !== 'same-site') return false;
+  // A real click on a link (webmail, chat) is a user-activated navigation: let it through.
+  // A page can't fake that, so each attempt still costs the attacker a click.
+  return !(req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-user'] === '?1');
 }
 
 /**
