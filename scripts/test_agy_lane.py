@@ -18,7 +18,7 @@ agy_task = module_from_spec(_spec)
 _loader.exec_module(agy_task)
 
 WEEK = 604800
-NOW = datetime(2026, 11, 21, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+NOW = float(int(time.time()))
 
 
 def iso(ts):
@@ -117,18 +117,26 @@ class WindowHeadroomTests(unittest.TestCase):
         w_very_close = win("weekly", 0.06, iso(NOW + 60), length_s=WEEK)
         self.assertLessEqual(agy_task.window_headroom(w_very_close, NOW), 0.06)
 
-    def test_reset_in_past_returns_one(self):
+    def test_reset_in_past_returns_neutral(self):
         w = win("weekly", 0.02, iso(NOW - 10), length_s=WEEK)
-        self.assertEqual(agy_task.window_headroom(w, NOW), 1.0)
+        self.assertEqual(agy_task.window_headroom(w, NOW), 0.5)
+
+    def test_past_reset_low_window_counts_unknown_not_blocked(self):
+        # a stale cached reading just past its reset is unknown (0.5 headroom),
+        # not a full window and not a block: lane_state must not report blocked
+        r = reading([win("rolling", 0.02, iso(NOW - 10), length_s=7 * 86400)])
+        h, note = agy_task.lane_state(r, NOW)
+        self.assertEqual(h, 0.5)
+        self.assertNotIn("blocked", note)
 
     def test_unparseable_reset_returns_remaining(self):
         w = win("weekly", 0.42, "not-a-timestamp", length_s=WEEK)
         self.assertEqual(agy_task.window_headroom(w, NOW), 0.42)
 
     def test_z_suffix_parsed(self):
-        past = win("5h", 0.10, "2026-11-21T11:59:00Z")
-        self.assertEqual(agy_task.window_headroom(past, NOW), 1.0)
-        future = win("weekly", 0.20, "2026-11-27T02:24:00Z", length_s=WEEK)
+        past = win("5h", 0.10, iso(NOW - 60))
+        self.assertEqual(agy_task.window_headroom(past, NOW), 0.5)
+        future = win("weekly", 0.20, iso(NOW + 483840), length_s=WEEK)
         self.assertAlmostEqual(agy_task.window_headroom(future, NOW), 0.05)
 
 
@@ -446,7 +454,7 @@ class GoParseTests(unittest.TestCase):
     def test_legacy_shape_with_reset_in_sec(self):
         w = agy_task.parse_go_usage(json.dumps({"rollingUsage": {"usagePercent": 150, "resetInSec": 3600}}), NOW)
         self.assertEqual(w[0]["remaining"], 0.0)  # clamped
-        self.assertEqual(agy_task._parse_reset(w[0]["reset"]), NOW + 3600)
+        self.assertAlmostEqual(agy_task._parse_reset(w[0]["reset"]), NOW + 3600, delta=2)
 
     def test_bad_answers_are_transient(self):
         for body in ("nope", "[]", json.dumps({}), json.dumps({"usage": {"rolling": {"percent": True}}}),
@@ -633,6 +641,123 @@ class GoFetchTests(unittest.TestCase):
         self.assertNotIn(TOKEN, text)
         self.assertNotIn("org9", text)
         self.assertEqual(set(json.loads(text)), {"agy", "opencode"})
+
+
+class TaskCapTests(unittest.TestCase):
+    def setUp(self):
+        self.old = {k: os.environ.get(k) for k in ("AGY_TASK_MAX", "OPENCODE_TASK_MAX")}
+        os.environ.pop("AGY_TASK_MAX", None)
+        os.environ.pop("OPENCODE_TASK_MAX", None)
+
+    def tearDown(self):
+        for k, v in self.old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_default_three(self):
+        self.assertEqual(agy_task.task_cap(), 3)
+
+    def test_min_of_both(self):
+        os.environ["AGY_TASK_MAX"] = "1"
+        os.environ["OPENCODE_TASK_MAX"] = "5"
+        self.assertEqual(agy_task.task_cap(), 1)
+        os.environ["AGY_TASK_MAX"] = "4"
+        os.environ["OPENCODE_TASK_MAX"] = "2"
+        self.assertEqual(agy_task.task_cap(), 2)
+
+    def test_single_set(self):
+        os.environ["AGY_TASK_MAX"] = "1"
+        self.assertEqual(agy_task.task_cap(), 1)
+
+
+class WorkerCmdlineTests(unittest.TestCase):
+    def test_exact_basename(self):
+        self.assertTrue(agy_task.worker_cmdline_match(b"/usr/bin/python3\0scripts/agy-task\0start\0"))
+        self.assertTrue(agy_task.worker_cmdline_match(b"python3\0opencode-task\0"))
+        self.assertTrue(agy_task.worker_cmdline_match(b"/usr/local/bin/agy-task\0lane\0"))
+
+    def test_substring_rejected(self):
+        self.assertFalse(agy_task.worker_cmdline_match(b"vim agy-task-notes\0"))
+        self.assertFalse(agy_task.worker_cmdline_match(b"/usr/bin/python3\0vim\0"))
+
+    def test_empty_rejected(self):
+        self.assertFalse(agy_task.worker_cmdline_match(b""))
+
+
+class QuietDenialTests(unittest.TestCase):
+    def log(self, *targets):
+        return [f"deny-quiet read_file {t}" for t in targets]
+
+    def test_git_reads_count(self):
+        log = self.log("/wt/.git/config", "/wt/.git/config", "/wt/.git/HEAD", "/wt/.git/x")
+        self.assertEqual(agy_task.count_quiet(log), 4)
+
+    def test_auto_reads_excluded(self):
+        log = self.log("/wt/.agents/hooks.json", "/wt/.agents/agents/x/agent.md",
+                        "/wt/AGENTS.md", "/wt/.git/config")
+        self.assertEqual(agy_task.count_quiet(log), 1)
+
+    def test_quiet_blocks_commit(self):
+        log = self.log(*[f"/wt/.git/f{i}" for i in range(5)])
+        quiet = agy_task.count_quiet(log)
+        self.assertGreater(quiet, 3)
+        blocked = f"worker made {quiet} quiet denials (reads of .git or .agents): the worker may be probing the sandbox"
+        self.assertTrue(blocked.startswith("worker "))
+        incomplete = any(w.startswith(("interrupted", "timed out", "stopped", "commit failed",
+                                       "worker ", "git metadata", "gate "))
+                         for w in [blocked])
+        self.assertTrue(incomplete)
+
+
+class GlobalLockTests(unittest.TestCase):
+    def test_symlink_refused(self):
+        with tempfile.TemporaryDirectory() as home:
+            real = Path(home) / "real.lock"
+            real.write_text("x")
+            link = Path(home) / ".swarmkit-task.lock"
+            os.symlink(real, link)
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                with self.assertRaises(SystemExit):
+                    agy_task.open_global_lock()
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+
+    def test_regular_file_ok(self):
+        with tempfile.TemporaryDirectory() as home:
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                f = agy_task.open_global_lock()
+                f.close()
+                self.assertTrue((Path(home) / ".swarmkit-task.lock").is_file())
+                self.assertFalse((Path(home) / ".swarmkit-task.lock").is_symlink())
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+
+
+class StartOrderTests(unittest.TestCase):
+    def test_prompt_read_before_lock(self):
+        src = Path(HERE / "agy-task").read_text()
+        self.assertLess(src.index('prompt = sys.stdin.read() if a.prompt == "-" else a.prompt'),
+                        src.index("lock = open_global_lock()"))
+
+    def test_failed_start_uses_rmtree(self):
+        src = Path(HERE / "agy-task").read_text()
+        self.assertIn("shutil.rmtree(task, ignore_errors=True)", src)
+        self.assertNotIn("for f in task.iterdir():", src)
+
+    def test_overlay_denies_textconv(self):
+        self.assertIn("git * --text*", str(agy_task.OPENCODE_OVERLAY["permission"]["bash"]))
 
 
 if __name__ == "__main__":

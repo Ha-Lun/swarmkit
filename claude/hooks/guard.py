@@ -255,7 +255,8 @@ LEAD_INTERPRETERS = {'python', 'python3', 'node', 'perl', 'ruby', 'bash', 'sh', 
 WRITE_CODE = re.compile(
     r"""open\([^)]*['"][wax]\+?b?['"]|\.write_(?:text|bytes)\(|(?:write|append)FileSync|fs\.(?:promises\.)?"""
     r"""(?:writeFile|appendFile|rm|unlink|rename|mkdir|cp)\b|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rename|"""
-    r"""replace|makedirs|mkdir|rmdir)\(|\.unlink\(|\.(?:rename|touch|mkdir)\(|\bsed\s+(?:-\w*i|--in-place)""")
+    r"""replace|makedirs|mkdir|rmdir|system|popen|exec\w*|spawn\w*)\(|subprocess|child_process|execSync|spawnSync|"""
+    r"""File\.delete|\bunlink\b|\bsystem\s*\(|\.unlink\(|\.(?:rename|touch|mkdir)\(|\bsed\s+(?:-\w*i|--in-place)""")
 HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][\w-]*)\1[^\n]*\n(.*?)(?:\n[\t ]*\2[\t ]*(?:\n|$)|\Z)", re.S)
 
 

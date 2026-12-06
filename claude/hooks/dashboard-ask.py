@@ -25,6 +25,7 @@ MAX_MESSAGE = 4000
 MAX_ANSWERS = 4
 MAX_ANSWER = 4000
 TIMEOUT = 870
+CONNECT_TIMEOUT = 5
 
 
 class Pass(Exception):
@@ -41,9 +42,12 @@ class UnixHTTPConnection(http.client.HTTPConnection):
     def connect(self):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.settimeout(self.timeout)
+            # The 870s answer window is for reading the reply; the connect
+            # itself must fail fast so a hung dashboard fails open in seconds.
+            sock.settimeout(CONNECT_TIMEOUT)
             sock.connect(self._path)
             check_peer(sock)
+            sock.settimeout(self.timeout)
         except BaseException:
             sock.close()
             raise

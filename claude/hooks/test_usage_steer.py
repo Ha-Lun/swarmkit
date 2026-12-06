@@ -13,7 +13,21 @@ HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage-steer.py"
 spec = importlib.util.spec_from_file_location("usage_steer", HOOK)
 steer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(steer)
+
+import importlib.machinery
+AGY_TASK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "agy-task")
+ago_loader = importlib.machinery.SourceFileLoader("agy_task_for_steer", AGY_TASK)
+ago_spec = importlib.util.spec_from_loader(ago_loader.name, ago_loader)
+agy_task = importlib.util.module_from_spec(ago_spec)
+ago_loader.exec_module(agy_task)
 TOKEN = "t" * 40
+
+import time
+from datetime import datetime, timezone
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def report(five=None, week=None, agy=0, oc=0, oc_limited=False):
@@ -104,6 +118,63 @@ class HookTest(unittest.TestCase):
     def test_note_ignores_bad_numbers(self):
         self.assertIsNone(steer.note({"claude": {"fiveHour": {"utilization": True}}}))
         self.assertIsNone(steer.note({}))
+
+
+class LaneAgreementTests(unittest.TestCase):
+    """usage-steer's headroom math and group set must agree with agy-task's lane_state."""
+
+    def test_headroom_agrees(self):
+        now = time.time()
+        limits = [
+            {"group": "Gemini", "window": "5h", "utilization": 20, "resetsAt": iso(now + 3600)},
+            {"group": "Gemini", "window": "weekly", "utilization": 80, "resetsAt": iso(now + 483840)},
+        ]
+        windows = [
+            {"name": "5h", "remaining": 0.80, "reset": iso(now + 3600), "length_s": None, "limited": False},
+            {"name": "weekly", "remaining": 0.20, "reset": iso(now + 483840),
+             "length_s": 604800, "limited": False},
+        ]
+        h_steer, blocked_steer = steer.lane_headroom(limits, steer.AGY_LENGTHS, now, group="Gemini")
+        h_lane, _ = agy_task.lane_state({"fail": None, "error": None, "windows": windows}, now)
+        self.assertFalse(blocked_steer)
+        self.assertIsNotNone(h_lane)
+        self.assertAlmostEqual(h_steer, h_lane, places=6)
+
+    def test_blocked_agrees(self):
+        now = time.time()
+        limits = [{"group": "Gemini", "window": "5h", "utilization": 98, "resetsAt": iso(now + 3600)}]
+        windows = [{"name": "5h", "remaining": 0.02, "reset": iso(now + 3600),
+                    "length_s": None, "limited": False}]
+        h_steer, blocked_steer = steer.lane_headroom(limits, steer.AGY_LENGTHS, now, group="Gemini")
+        h_lane, note = agy_task.lane_state({"fail": None, "error": None, "windows": windows}, now)
+        self.assertTrue(blocked_steer)
+        self.assertIsNone(h_lane)
+        self.assertIn("blocked", note)
+
+    def test_past_reset_unknown_agrees(self):
+        now = time.time()
+        limits = [{"group": "Gemini", "window": "5h", "utilization": 98, "resetsAt": iso(now - 10)}]
+        windows = [{"name": "5h", "remaining": 0.02, "reset": iso(now - 10),
+                    "length_s": None, "limited": False}]
+        h_steer, blocked_steer = steer.lane_headroom(limits, steer.AGY_LENGTHS, now, group="Gemini")
+        h_lane, _ = agy_task.lane_state({"fail": None, "error": None, "windows": windows}, now)
+        self.assertFalse(blocked_steer)
+        self.assertEqual(h_steer, 0.5)
+        self.assertEqual(h_lane, 0.5)
+
+    def test_argon_ignored(self):
+        now = time.time()
+        limits = [
+            {"group": "Argon", "window": "5h", "utilization": 99, "resetsAt": iso(now + 3600)},
+            {"group": "Gemini", "window": "5h", "utilization": 10, "resetsAt": iso(now + 3600)},
+        ]
+        lanes = steer.worker_lanes({"agy": {"limits": limits}, "opencode": {"limits": []}}, now)
+        self.assertEqual(lanes, [("agy", 10)])
+
+    def test_go_lengths_match_lane(self):
+        self.assertEqual(set(steer.GO_LENGTHS), {"rolling", "weekly", "monthly"})
+        self.assertEqual(steer.GO_LENGTHS["weekly"], agy_task.LANE_WINDOWS["weekly"])
+        self.assertEqual(steer.GO_LENGTHS["monthly"], agy_task.LANE_WINDOWS["monthly"])
 
 
 if __name__ == "__main__":

@@ -6,7 +6,9 @@ Stdlib only, run as `python3 -I`. Reads GET /api/usage from the local SwarmKit d
 window is at STEER% or more, adds a short note to the prompt's context. Below that, or on any
 problem (dashboard down, no token, timeout, bad reply), it prints nothing and exits 0.
 """
+import datetime
 import json
+import math
 import os
 import sys
 import urllib.request
@@ -16,6 +18,12 @@ HANDOFF = 90   # hand the rest of the task to a worker now
 WORKER_FULL = 95
 TIMEOUT = 1.5
 MAX_REPLY = 256 * 1024
+
+# Window lengths in seconds, mirroring agy-task's lane_state (None = no pace
+# adjustment). Copied here because this hook runs under `python3 -I` and so
+# cannot import agy-task.
+AGY_LENGTHS = {"5h": None, "weekly": 7 * 86400}
+GO_LENGTHS = {"rolling": None, "weekly": 7 * 86400, "monthly": 30 * 86400}
 
 
 def config_base():
@@ -40,26 +48,86 @@ def pct(limit):
     return round(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
-def worker_lanes(report):
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def _parse_reset(reset):
+    if not isinstance(reset, str) or not reset:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(reset[:-1] + "+00:00" if reset.endswith("Z") else reset)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def window_headroom(remaining, reset, length_s, now):
+    """Pace-adjusted headroom (0-1 free), mirroring agy-task's lane math: long
+    windows scale by remaining/time-left, never boosted above remaining, and a
+    reset already past means the reading is stale (unknown, 0.5)."""
+    rt = _parse_reset(reset)
+    if rt is not None and rt <= now:
+        return 0.5
+    if length_s is None or rt is None:
+        return remaining
+    tlf = max(0.05, min(1.0, (rt - now) / length_s))
+    return remaining * min(1.0, remaining / tlf)
+
+
+def lane_headroom(limits, lengths, now, group=None):
+    """(headroom 0-1, blocked bool) for one lane's dashboard limits. Only the
+    worker model group counts (agy: Gemini, i.e. lane's Gemini Models; Argon
+    and Claude/GPT are separate quotas). A limited window or any window <5%
+    left with its reset still ahead blocks the lane."""
+    headrooms = []
+    for lim in limits or []:
+        if not isinstance(lim, dict):
+            continue
+        if group is not None and lim.get("group") != group:
+            continue
+        name = lim.get("window")
+        if name not in lengths:
+            continue
+        if lim.get("limited"):
+            return 0.0, True
+        u = _num(lim.get("utilization"))
+        if u is None:
+            continue
+        remaining = max(0.0, min(1.0, 1 - u / 100))
+        if remaining < 0.05:
+            rt = _parse_reset(lim.get("resetsAt"))
+            if rt is None or rt > now:
+                return remaining, True
+        headrooms.append(window_headroom(remaining, lim.get("resetsAt"), lengths[name], now))
+    if not headrooms:
+        return None, False
+    return min(headrooms), False
+
+
+def worker_lanes(report, now=None):
     """('agy', worst %) and ('OpenCode', worst %) from the plan windows the dashboard reports."""
+    import time as _time
+    now = _time.time() if now is None else now
     lanes = []
-    agy = [pct(l) for l in report.get("agy", {}).get("limits") or [] if l.get("group") == "Gemini"]
-    oc = report.get("opencode", {}).get("limits") or []
-    ocp = [100 if l.get("limited") else pct(l) for l in oc]
-    for name, vals in (("agy", agy), ("OpenCode", ocp)):
-        vals = [v for v in vals if v is not None]
-        if vals:
-            lanes.append((name, max(vals)))
+    h, blocked = lane_headroom(report.get("agy", {}).get("limits"), AGY_LENGTHS, now, group="Gemini")
+    if h is not None:
+        lanes.append(("agy", 100 if blocked else round((1 - h) * 100)))
+    h, blocked = lane_headroom(report.get("opencode", {}).get("limits"), GO_LENGTHS, now)
+    if h is not None:
+        lanes.append(("OpenCode", 100 if blocked else round((1 - h) * 100)))
     return lanes
 
 
-def note(report):
+def note(report, now=None):
     claude = report.get("claude") or {}
     five, week = pct(claude.get("fiveHour")), pct(claude.get("sevenDay"))
     level = max([v for v in (five, week) if v is not None], default=None)
     if level is None or level < STEER:
         return None
-    lanes = worker_lanes(report)
+    lanes = worker_lanes(report, now)
     full = [n for n, v in lanes if v >= WORKER_FULL]
     open_lanes = [n for n, v in lanes if v < WORKER_FULL]
     parts = [f"Claude plan usage is at {level}% (5h {five if five is not None else '?'}%, "
