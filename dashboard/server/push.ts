@@ -189,7 +189,8 @@ export function createPushStore(file = pushFilePath(), generate: () => VapidKeys
   async function readFromDisk(): Promise<StoreData> {
     let handle;
     try {
-      handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+      // O_NONBLOCK: a FIFO planted at the path must not hang open() before the isFile() check.
+      handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
         return { subscriptions: [] };

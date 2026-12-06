@@ -91,7 +91,7 @@ export function resolveVapidSubject(raw: unknown): string {
   if (subject && isValidSubject(subject)) return subject;
   if (!warnedBadSubject) {
     warnedBadSubject = true;
-    console.warn(`invalid PUSH_SUBJECT ${JSON.stringify(String(raw ?? ''))}; falling back to ${DEFAULT_VAPID_SUBJECT}`);
+    console.warn(`invalid PUSH_SUBJECT; falling back to ${DEFAULT_VAPID_SUBJECT}`);
   }
   return DEFAULT_VAPID_SUBJECT;
 }
