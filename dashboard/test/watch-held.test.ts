@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, mkdtemp, rm, utimes, writeFile, readFile, rename } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { rmSync } from 'node:fs';
@@ -38,7 +39,22 @@ describe('TranscriptWatcher held sessions', () => {
   let watcher: TranscriptWatcher;
   let prevConfigDir: string | undefined;
 
+  let claudeProc: ChildProcess | undefined;
+  let claudePid = 0;
+
   beforeAll(async () => {
+    claudeProc = spawn(
+      process.execPath,
+      ['-e', 'console.log("ready"); setInterval(() => {}, 60_000);', '/claude'],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    await new Promise<void>((resolve, reject) => {
+      claudeProc.stdout!.once('data', () => resolve());
+      claudeProc.once('error', reject);
+      claudeProc.once('exit', (code) => reject(new Error(`helper exited ${code}`)));
+    });
+    claudePid = claudeProc.pid!;
+
     base = await mkdtemp(path.join(tmpdir(), 'fleet-watch-held-'));
     prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = base;
@@ -51,9 +67,9 @@ describe('TranscriptWatcher held sessions', () => {
     await writeFile(oldFile, `${userLine}\n${assistantLine}\n`);
     const old = new Date(Date.now() - 20 * 24 * 60 * 60_000);
     await utimes(oldFile, old, old);
-    holderFile = path.join(sessionsDir, `${process.pid}.json`);
+    holderFile = path.join(sessionsDir, `${claudePid}.json`);
     await writeFile(holderFile, JSON.stringify({
-      pid: process.pid, // alive via the default probe
+      pid: claudePid, // alive via the default probe
       sessionId: 'old-held-id',
       cwd: '/repo/oldheld',
       kind: 'interactive',
@@ -73,6 +89,7 @@ describe('TranscriptWatcher held sessions', () => {
 
   afterAll(async () => {
     watcher.stop();
+    claudeProc?.kill('SIGKILL');
     if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
     rmSync(base, { recursive: true, force: true });
@@ -117,7 +134,7 @@ describe('TranscriptWatcher held sessions', () => {
 
   it('skips a holder whose transcript does not exist yet', async () => {
     await writeFile(path.join(sessionsDir, 'fresh.json'), JSON.stringify({
-      pid: process.pid,
+      pid: claudePid,
       sessionId: 'no-transcript',
       kind: 'interactive',
       status: 'idle',
@@ -139,7 +156,8 @@ describe('TranscriptWatcher held sessions', () => {
     expect(before.terminal).toEqual({ pane: true, busy: false });
 
     // The claude process exits: the holder file goes away. The very next scan must
-    // tell the clients (the tab would otherwise stick at idle forever).
+    // tell the clients (the tab would otherwise stick at idle forever) and remove
+    // the aged-out held session from connected clients.
     await rm(holderFile);
     events.length = 0;
     await watcher.scanNow();
@@ -148,6 +166,7 @@ describe('TranscriptWatcher held sessions', () => {
     const after = upserts[upserts.length - 1]!.session;
     expect(after.status).toBe('done'); // old mtime, no holder: the session ended
     expect(after.terminal).toBeUndefined();
+    expect(events.some(e => e.type === 'session.removed' && e.sessionId === 'old-held-id')).toBe(true);
     // Gone from the listing again: outside the window and no longer held.
     expect(watcher.list().find(s => s.id === 'old-held-id')).toBeUndefined();
   });
@@ -158,7 +177,7 @@ describe('TranscriptWatcher held sessions', () => {
     await writeFile(file, `${userLine}\n${assistantLine}\n`);
     const holderFile2 = path.join(sessionsDir, 'gone-get.json');
     await writeFile(holderFile2, JSON.stringify({
-      pid: process.pid,
+      pid: claudePid,
       sessionId: 'gone-via-get',
       cwd: '/repo/oldheld',
       kind: 'interactive',
@@ -185,6 +204,8 @@ describe('TranscriptWatcher held sessions', () => {
     const after = upserts[upserts.length - 1]!.session;
     expect(after.status).toBe('done');
     expect(after.terminal).toBeUndefined();
+    // In heads (inside the listing window), so session.removed is NOT emitted.
+    expect(seen.some(e => e.type === 'session.removed' && e.sessionId === 'gone-via-get')).toBe(false);
     expect(detail).toBeDefined();
     w.stop();
   });
@@ -193,7 +214,7 @@ describe('TranscriptWatcher held sessions', () => {
     // The 20-day-old session's holder again: it is outside the listing window, so
     // resume/commands/artifacts must still find it through the held head.
     await writeFile(holderFile, JSON.stringify({
-      pid: process.pid,
+      pid: claudePid,
       sessionId: 'old-held-id',
       cwd: '/repo/oldheld',
       kind: 'interactive',
@@ -222,7 +243,7 @@ describe('TranscriptWatcher held sessions', () => {
     await writeFile(file, `${userLine}\n${assistantLine}\n`);
     const holderFile2 = path.join(sessionsDir, 'gone-marks.json');
     await writeFile(holderFile2, JSON.stringify({
-      pid: process.pid,
+      pid: claudePid,
       sessionId: 'gone-marks',
       cwd: '/repo/oldheld',
       kind: 'interactive',
@@ -258,7 +279,7 @@ describe('TranscriptWatcher held sessions', () => {
     const missTranscript = path.join(projectsDir, 'proj-old', 'missing-held.jsonl');
     const putHolder = async (status: string) => {
       await writeFile(`${missHolder}.tmp`, JSON.stringify({
-        pid: process.pid,
+        pid: claudePid,
         sessionId: 'missing-held',
         cwd: '/repo/oldheld',
         kind: 'interactive',
@@ -331,7 +352,7 @@ describe('TranscriptWatcher held sessions', () => {
     try {
       await mkdir(dirTranscript, { recursive: true });
       await writeFile(dirHolder, JSON.stringify({
-        pid: process.pid,
+        pid: claudePid,
         sessionId: 'dir-held',
         cwd: '/repo/oldheld',
         kind: 'interactive',

@@ -76,6 +76,8 @@ const ACCESS_MS = 10 * 60_000;
 const MAX_LIVE = 20;
 /** Cached meta.json entries per watcher. */
 const MAX_META_CACHE = 500;
+/** Max recent working directories retained across scans. */
+const MAX_CWDS = 500;
 /** Transcripts listed (and head-cached) per watcher: the newest by mtime, the rest are hidden. */
 const MAX_HEAD_SESSIONS = 300;
 /** Listing window for transcripts, unless the caller overrides it: 14 days. */
@@ -103,6 +105,8 @@ export class TranscriptWatcher {
   private timer: ReturnType<typeof setInterval> | undefined;
   private scanning = false;
   private lastRefreshMs = 0;
+  /** Per-session lock so parseFull/refreshLive never run concurrently on the same LiveSession. */
+  private sessionInFlight = new Map<string, Promise<void>>();
 
   constructor(opts: WatcherOptions) {
     this.root = opts.root ?? join(claudeConfigDir(), 'projects');
@@ -160,23 +164,40 @@ export class TranscriptWatcher {
       for (const { id, head } of fresh) {
         if (parsed >= PARSE_PER_TICK) break;
         try {
-          const { live, events } = await this.parseFull(head.path, id);
-          this.live.set(id, live);
-          this.flushEvents(events, live);
-          parsed++;
+          const didParse = await this.withSessionLock(id, async () => {
+            if (this.skipFn(id) || this.live.has(id)) return false;
+            const { live, events } = await this.parseFull(head.path, id);
+            if (this.skipFn(id)) return false;
+            this.live.set(id, live);
+            this.flushEvents(events, live);
+            return true;
+          });
+          if (didParse) parsed++;
         } catch {
           // unreadable session file: try again next pass
         }
       }
       // Eager parses can have overshot the cap again: trim once more.
       await this.trimLiveToCap();
-      for (const [id, entry] of [...this.live.entries()]) {
+      for (const [id] of [...this.live.entries()]) {
         if (this.skipFn(id)) {
           this.live.delete(id);
           continue;
         }
-        const events = await this.refreshLive(entry);
-        this.flushEvents(events, this.live.get(id) ?? entry);
+        await this.withSessionLock(id, async () => {
+          if (this.skipFn(id)) {
+            this.live.delete(id);
+            return;
+          }
+          const current = this.live.get(id);
+          if (!current) return;
+          const events = await this.refreshLive(current);
+          if (this.skipFn(id)) {
+            this.live.delete(id);
+            return;
+          }
+          this.flushEvents(events, this.live.get(id) ?? current);
+        });
       }
     } finally {
       this.scanning = false;
@@ -280,29 +301,59 @@ export class TranscriptWatcher {
     return [...out.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
+  /** Serializes parseFull/refreshLive per session id so concurrent callers never race on one LiveSession. */
+  private async withSessionLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    while (this.sessionInFlight.has(id)) {
+      await this.sessionInFlight.get(id);
+    }
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.sessionInFlight.set(id, gate);
+    try {
+      return await fn();
+    } finally {
+      if (this.sessionInFlight.get(id) === gate) {
+        this.sessionInFlight.delete(id);
+      }
+      release();
+    }
+  }
+
   /** Parses the session lazily on first call, then keeps tailing it. */
   async get(sessionId: string): Promise<SessionDetail | undefined> {
     if (this.skipFn(sessionId)) return undefined;
-    let live = this.live.get(sessionId);
     // Holders (and their diff) before the first summary leaves: the detail must not
     // report a stale holder state the diff has not emitted yet.
     await this.refreshHolders();
-    if (!live) {
-      const file = await this.findFile(sessionId);
-      if (!file) return undefined;
-      try {
-        const parsed = await this.parseFull(file, sessionId);
-        live = parsed.live;
-        this.live.set(sessionId, parsed.live);
-        this.flushEvents(parsed.events, parsed.live);
-      } catch {
+    if (this.skipFn(sessionId)) return undefined;
+    return this.withSessionLock(sessionId, async () => {
+      if (this.skipFn(sessionId)) return undefined;
+      let live = this.live.get(sessionId);
+      if (!live) {
+        const file = await this.findFile(sessionId);
+        if (this.skipFn(sessionId) || !file) return undefined;
+        try {
+          const parsed = await this.parseFull(file, sessionId);
+          if (this.skipFn(sessionId)) return undefined;
+          live = parsed.live;
+          this.live.set(sessionId, live);
+          this.flushEvents(parsed.events, live);
+        } catch {
+          return undefined;
+        }
+      }
+      const events = await this.refreshLive(live);
+      if (this.skipFn(sessionId)) {
+        this.live.delete(sessionId);
         return undefined;
       }
-    }
-    const events = await this.refreshLive(live);
-    live.lastAccess = Date.now();
-    this.flushEvents(events, live);
-    return this.detailFor(live);
+      live = this.live.get(sessionId) ?? live;
+      live.lastAccess = Date.now();
+      this.flushEvents(events, live);
+      return this.detailFor(live);
+    });
   }
 
   /** Recent cwds from transcripts, most recent first. */
@@ -390,21 +441,31 @@ export class TranscriptWatcher {
   /** Raw paths the terminal session's write tool calls named (Write/Edit/MultiEdit/NotebookEdit). */
   async writtenPaths(id: string): Promise<string[] | undefined> {
     if (this.skipFn(id)) return undefined;
-    let live = this.live.get(id);
-    if (!live) {
-      const file = await this.findFile(id);
-      if (!file) return undefined;
-      try {
-        const parsed = await this.parseFull(file, id);
-        live = parsed.live;
-        this.live.set(id, parsed.live);
-        this.flushEvents(parsed.events, parsed.live);
-      } catch {
+    return this.withSessionLock(id, async () => {
+      if (this.skipFn(id)) return undefined;
+      let live = this.live.get(id);
+      if (!live) {
+        const file = await this.findFile(id);
+        if (this.skipFn(id) || !file) return undefined;
+        try {
+          const parsed = await this.parseFull(file, id);
+          if (this.skipFn(id)) return undefined;
+          live = parsed.live;
+          this.live.set(id, live);
+          this.flushEvents(parsed.events, live);
+        } catch {
+          return undefined;
+        }
+      }
+      const events = await this.refreshLive(live);
+      if (this.skipFn(id)) {
+        this.live.delete(id);
         return undefined;
       }
-    }
-    this.flushEvents(await this.refreshLive(live), live);
-    return [...(live.tree.writtenPaths ?? [])];
+      live = this.live.get(id) ?? live;
+      this.flushEvents(events, live);
+      return [...(live.tree.writtenPaths ?? [])];
+    });
   }
 
   /**
@@ -538,7 +599,11 @@ export class TranscriptWatcher {
     }
     // Head entries read on demand for gone holders are no longer needed.
     for (const id of prev.keys()) {
-      if (!next.has(id)) this.heldHeads.delete(id);
+      if (!next.has(id)) {
+        if (this.heldHeads.delete(id) && !this.heads.has(id) && !this.live.has(id) && !this.skipFn(id)) {
+          this.emitFn({ type: 'session.removed', sessionId: id });
+        }
+      }
     }
   }
 
@@ -748,6 +813,7 @@ export class TranscriptWatcher {
     const events: ServerEvent[] = [];
     try {
       const parsed = await this.parseFull(live.path, live.id);
+      if (this.skipFn(live.id)) return [];
       this.live.set(live.id, parsed.live);
       for (const node of parsed.live.tree.nodes.values()) {
         events.push(upsertEvent(node));
@@ -977,8 +1043,21 @@ export class TranscriptWatcher {
   }
 
   private noteCwd(cwd: string, mtimeMs: number): void {
-    if (cwd && (!this.cwds.has(cwd) || this.cwds.get(cwd)! < mtimeMs)) {
-      this.cwds.set(cwd, mtimeMs);
+    if (!cwd) return;
+    const prev = this.cwds.get(cwd);
+    if (prev !== undefined && prev >= mtimeMs) return;
+    this.cwds.set(cwd, mtimeMs);
+    while (this.cwds.size > MAX_CWDS) {
+      let oldestCwd: string | undefined;
+      let oldestMtime = Infinity;
+      for (const [k, t] of this.cwds) {
+        if (t < oldestMtime) {
+          oldestMtime = t;
+          oldestCwd = k;
+        }
+      }
+      if (oldestCwd === undefined) break;
+      this.cwds.delete(oldestCwd);
     }
   }
 

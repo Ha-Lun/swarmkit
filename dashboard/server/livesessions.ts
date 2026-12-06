@@ -5,6 +5,7 @@
 //    "entrypoint":"cli","status":"busy","updatedAt":1792758047062,...}
 // Resuming a session that such a process still owns would fork it: a second process
 // appending to the same transcript. This file answers "who holds this session id".
+import { readFileSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { claudeConfigDir } from './paths.ts';
@@ -36,19 +37,33 @@ const BULK_TTL_MS = 2_000;
 const MAX_BULK_CACHE = 8;
 const bulkCache = new Map<string, { at: number; dirMtime: number; holders: Map<string, LiveHolder> }>();
 
-/**
- * Default liveness probe: signal 0 succeeds -> alive; EPERM counts as alive (a pid
- * owned by another uid exists); ESRCH means the process is gone. A stale heartbeat
- * JSON file may outlive its process, so a holder only counts while this reports alive.
- */
-function defaultIsAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+function killAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
+}
+
+/**
+ * Default liveness probe: when `/proc/<pid>/cmdline` is readable, the process must
+ * be a Claude Code process (`basename(argv[0])` contains `'claude'`, or a later arg
+ * contains `'/claude'` or ends in `'claude'`). When `/proc` is unavailable, falls
+ * back to signal 0 (EPERM counts as alive; ESRCH means the process is gone).
+ */
+export function defaultIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  let raw: string;
+  try {
+    raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+  } catch {
+    return killAlive(pid);
+  }
+  const args = raw.split('\0');
+  const argv0 = args[0] ? path.basename(args[0]) : '';
+  if (argv0.includes('claude')) return true;
+  return args.slice(1).some((arg) => arg.includes('/claude') || arg.endsWith('claude'));
 }
 
 /** First parsed JSON object of a sessions-dir file, or undefined for anything else. */

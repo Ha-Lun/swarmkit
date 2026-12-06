@@ -419,6 +419,69 @@ describe('createLimitHandler', () => {
     expect(resolved).toHaveLength(0);
     expect(notified).toHaveLength(0);
   });
+
+  it('does nothing if the source session is evicted, stopped or resumed while getLaneLimits awaits', async () => {
+    const laneLimits = { agy: agyPart(agyLimits([10])), opencode: opencodePart(goLimits([5])) };
+    for (const change of ['evicted', 'stopped', 'resumed', 'resumed-nonlimit-error'] as const) {
+      let current: (HandoffSession & {
+        status?: 'running' | 'error' | 'stopped';
+        limitReached?: LimitReached;
+      }) | undefined = {
+        ...handoffSession(),
+        status: 'error',
+        limitReached: { window: 'five_hour', resetsAt: null, fallback: null },
+      };
+      const started: unknown[] = [];
+      const resolved: unknown[] = [];
+      const notified: unknown[] = [];
+      const sdk: LimitSdk = {
+        get: (id) => (id === 'old' ? current : undefined),
+        start: (opts) => { started.push(opts); return 'new-id'; },
+        resolveLimit: (id, fb) => { resolved.push({ id, fb }); },
+      };
+      const handler = createLimitHandler({
+        sdk,
+        getLaneLimits: async () => {
+          if (change === 'evicted') current = undefined;
+          else if (change === 'stopped') {
+            current = { ...current!, status: 'stopped', nodes: [node({ id: 'root', status: 'stopped' })] };
+          } else if (change === 'resumed') {
+            current = { ...current!, status: 'running', limitReached: undefined, nodes: [node({ id: 'root', status: 'running' })] };
+          } else {
+            current = { ...current!, status: 'error', limitReached: undefined };
+          }
+          return laneLimits;
+        },
+        runtimesStatus: () => runtimes(true, true),
+        notifyLimit: (args) => { notified.push(args); },
+      });
+      await handler('old', limitInfo);
+      expect(started).toHaveLength(0);
+      expect(resolved).toHaveLength(0);
+      expect(notified).toHaveLength(0);
+    }
+  });
+
+  it('resolves null fallback and notifies when sdk.start() throws', async () => {
+    const { sdk, resolved, notified } = fakeSdk(handoffSession());
+    sdk.start = () => {
+      throw new Error('cwd vanished');
+    };
+    const handler = createLimitHandler({
+      sdk,
+      getLaneLimits: async () => ({
+        agy: agyPart(agyLimits([10])),
+        opencode: opencodePart(goLimits([5])),
+      }),
+      runtimesStatus: () => runtimes(true, true),
+      notifyLimit: (args) => {
+        notified.push(args);
+      },
+    });
+    await handler('old', limitInfo);
+    expect(resolved).toEqual([{ id: 'old', fallback: null }]);
+    expect(notified).toEqual([{ oldId: 'old', title: 'Old title', resetsAt: null, fallback: null }]);
+  });
 });
 
 describe('lane limits', () => {

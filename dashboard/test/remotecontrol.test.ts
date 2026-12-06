@@ -1,11 +1,34 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createRemoteControls, isRemoteControlCommand, nameFrom } from '../server/remotecontrol.ts';
 
 const S = '\u001f';
 const row = (...f: string[]) => f.join(S);
+const tempDirs: string[] = [];
+let claudeProc: ChildProcess | undefined;
+let claudePid = 0;
+
+beforeAll(async () => {
+  claudeProc = spawn(
+    process.execPath,
+    ['-e', 'console.log("ready"); setInterval(() => {}, 60_000);', '/claude'],
+    { stdio: ['ignore', 'pipe', 'ignore'] },
+  );
+  await new Promise<void>((resolve, reject) => {
+    claudeProc.stdout!.once('data', () => resolve());
+    claudeProc.once('error', reject);
+    claudeProc.once('exit', (code) => reject(new Error(`helper exited ${code}`)));
+  });
+  claudePid = claudeProc.pid!;
+});
+
+afterAll(() => {
+  claudeProc?.kill('SIGKILL');
+  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+});
 
 function fakeTmux(panes: string[], captures: Record<string, string>) {
   const calls: string[][] = [];
@@ -29,7 +52,8 @@ const panes = [
 /** A sessions dir with a live session file for pane %6 and a stale one for %2. */
 function sessionsDir() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'rc-sessions-'));
-  writeFileSync(path.join(dir, '1.json'), JSON.stringify({ pid: process.pid, tmux: 'claude-rc:@6.%6', sessionId: '8bb5de59-103b-443e-8cbf-86547e16eb8f' }));
+  tempDirs.push(dir);
+  writeFileSync(path.join(dir, '1.json'), JSON.stringify({ pid: claudePid, tmux: 'claude-rc:@6.%6', sessionId: '8bb5de59-103b-443e-8cbf-86547e16eb8f' }));
   writeFileSync(path.join(dir, '2.json'), JSON.stringify({ pid: 2 ** 30, tmux: 'claude-rc:@2.%2', sessionId: '00000000-0000-0000-0000-000000000000' }));
   writeFileSync(path.join(dir, '3.json'), '{not json');
   return dir;
@@ -71,5 +95,18 @@ describe('remote-control panes', () => {
   it('returns an empty list when tmux is not running', async () => {
     const rc = createRemoteControls({ exec: async () => { throw new Error('no server'); }, ttlMs: 0, sessionsDir: sessionsDir() });
     expect(await rc.list()).toEqual([]);
+  });
+
+  it('rejects session entries without a positive integer pid or whose pid is not a claude process', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'rc-bad-pids-'));
+    tempDirs.push(dir);
+    writeFileSync(path.join(dir, 'no-pid.json'), JSON.stringify({ tmux: 'claude-rc:@2.%2', sessionId: '11111111-1111-1111-1111-111111111111' }));
+    writeFileSync(path.join(dir, 'zero-pid.json'), JSON.stringify({ pid: 0, tmux: 'claude-rc:@2.%2', sessionId: '22222222-2222-2222-2222-222222222222' }));
+    writeFileSync(path.join(dir, 'float-pid.json'), JSON.stringify({ pid: 1.5, tmux: 'claude-rc:@2.%2', sessionId: '33333333-3333-3333-3333-333333333333' }));
+    writeFileSync(path.join(dir, 'non-claude.json'), JSON.stringify({ pid: process.pid, tmux: 'claude-rc:@6.%6', sessionId: '44444444-4444-4444-4444-444444444444' }));
+    const { exec } = fakeTmux(panes, captures);
+    const list = await createRemoteControls({ exec, ttlMs: 0, sessionsDir: dir }).list();
+    expect(list.find((r) => r.id === '2')!.sessionId).toBeUndefined();
+    expect(list.find((r) => r.id === '6')!.sessionId).toBeUndefined();
   });
 });

@@ -769,6 +769,43 @@ describe('agy limits', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('reports available:true with windows:[] when task dir is missing but limits loaded', async () => {
+    const { exec } = fakeBoth({ stdout: goodLimits });
+    const report = await getUsage({
+      execFile: exec,
+      queryFactory: noProbeFactory,
+      taskDir: join(tmpdir(), 'no-such-agy-task-dir'),
+      state: createUsageState(),
+    });
+    expect(report.agy.available).toBe(true);
+    expect(report.agy.asOf).toEqual(expect.any(String));
+    expect(report.agy.windows).toEqual([]);
+    expect(report.agy.limits).toHaveLength(4);
+    expect(report.agy.error).toBeUndefined();
+  });
+
+  it('passes limitsError through when task dir is missing and limits fail', async () => {
+    const err = Object.assign(new Error('You are not logged into Antigravity'), {
+      stdout: 'You are not logged into Antigravity',
+      stderr: '',
+    });
+    const { exec } = fakeBoth({ error: err });
+    const report = await getUsage({
+      execFile: exec,
+      queryFactory: noProbeFactory,
+      taskDir: join(tmpdir(), 'no-such-agy-task-dir-2'),
+      state: createUsageState(),
+    });
+    expect(report.agy).toMatchObject({
+      available: false,
+      asOf: null,
+      error: 'agy task dir unreadable',
+      windows: [],
+      limitsError: 'agy not logged in',
+    });
+    expect(report.agy.limits).toBeUndefined();
+  });
 });
 
 describe('opencode Go limits', () => {

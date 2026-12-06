@@ -921,16 +921,26 @@ async function collectAgy(o: UsageOptions): Promise<AgyUsage> {
   // Scan and limits run in parallel so a cold `agy` spawn never stacks behind the dir scan.
   const [scan, limitsRes] = await Promise.all([collectAgyScan(o, dir), collectAgyLimits(o)]);
   if (scan.available) {
-    return {
+    const out: AgyUsage & { limitsError?: string } = {
       ...scan,
       ...(limitsRes.limits ? { limits: limitsRes.limits } : {}),
-      ...(limitsRes.error ? { error: limitsRes.error } : {}),
+      ...(limitsRes.error ? { error: limitsRes.error, limitsError: limitsRes.error } : {}),
+    };
+    return out;
+  }
+  if (limitsRes.limits) {
+    return {
+      available: true,
+      asOf: new Date(nowMs(o)).toISOString(),
+      windows: [],
+      limits: limitsRes.limits,
     };
   }
-  return {
+  const out: AgyUsage & { limitsError?: string } = {
     ...scan,
-    ...(limitsRes.limits ? { limits: limitsRes.limits } : {}),
+    ...(limitsRes.error ? { limitsError: limitsRes.error } : {}),
   };
+  return out;
 }
 
 // --- assembly -----------------------------------------------------------
