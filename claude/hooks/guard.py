@@ -307,11 +307,15 @@ def lead_bash_problem(cmd, cwd=None):
                 i += 2 if t in ('<', '<<<') else 1
                 continue
             segs.append((cur, cur_docs))
-            cur, cur_docs = [], []
+            # a pipe passes the heredoc on: `cat <<EOF | python3 -` feeds python
+            cur, cur_docs = [], (list(cur_docs) if t in ('|', '|&') else [])
         else:
             cur.append(t)
         i += 1
     segs.append((cur, cur_docs))
+    # a heredoc no segment claimed (e.g. inside "$(cat <<EOF ...)") counts for every interpreter
+    claimed = {d for _, docs in segs for d in docs}
+    orphans = [b for d, bs in bodies.items() if d not in claimed for b in bs]
     for words, docs in (s for s in segs if s[0]):
         # look through VAR=value prefixes and wrappers (env, xargs, sudo, timeout 5, ...) to the real command
         xargs = False  # its arguments come from stdin, so they cannot be checked
@@ -340,7 +344,7 @@ def lead_bash_problem(cmd, cwd=None):
                     problem = lead_bash_problem(c, cwd)
                     if problem:
                         return problem
-            elif any(WRITE_CODE.search(c) for c in code + [b for d in docs for b in bodies.get(d, [])]):
+            elif any(WRITE_CODE.search(c) for c in code + orphans + [b for d in docs for b in bodies.get(d, [])]):
                 return f'inline {name} code writes files'
     return None
 

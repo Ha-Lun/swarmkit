@@ -54,6 +54,8 @@ class LeadBash(unittest.TestCase):
             "ruby -e 'system(\"rm src/a.js\")'",
             "perl -e 'system(\"rm src/a.js\")'",
             "cat > src/a.js <<'EOF'\nconst x = 1;\nEOF",
+            "cat <<'EOF' | python3 -\nimport os; os.remove('x')\nEOF",
+            "python3 -c \"$(cat <<'EOF'\nimport os; os.remove('x')\nEOF\n)\"",
             "echo hi >> README.md",
             "printf 'x' &> out.txt",
             "sed -i 's/a/b/' src/a.js",
