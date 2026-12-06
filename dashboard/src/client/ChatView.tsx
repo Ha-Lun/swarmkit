@@ -12,6 +12,7 @@ import { DownloadIcon, FileIcon, PaperclipIcon } from './icons';
 import { matchWritten, turnArtifacts } from './artifacts';
 import { PermissionPanel } from './Permission';
 import { toolSummary } from './toolSummary';
+import { WINDOW_PAGE, anchorScrollTop, scrollKey, trapIndex, windowItems } from './transcriptWindow';
 import { ContinuedFrom, LimitNotice } from './Fallback';
 
 interface Props {
@@ -44,6 +45,9 @@ function firstLine(s: string): string {
   return line.length > 80 ? line.slice(0, 80) + '…' : line;
 }
 
+/** Roots of every chat item: the reveal anchor is the first of these in the column. */
+const ITEM_SELECTOR = '.chat-user, .chat-user-block, .chat-assistant, .chat-thinking-row, .chat-tools, .handoff, .chat-perm-line, .chat-note';
+
 /** User bubble: stored-image thumbnails above the text plus a lightbox viewer. */
 function UserBubble({ item }: { item: Extract<ChatItem, { type: 'user' }> }) {
   const images = (item.images ?? []).filter(isSafeImageUrl);
@@ -51,6 +55,7 @@ function UserBubble({ item }: { item: Extract<ChatItem, { type: 'user' }> }) {
   const [open, setOpen] = useState<number | null>(null);
   const thumbRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
   const returnTo = useRef<number | null>(null);
 
   useEffect(() => {
@@ -61,6 +66,22 @@ function UserBubble({ item }: { item: Extract<ChatItem, { type: 'user' }> }) {
         e.stopPropagation();
         returnTo.current = open;
         setOpen(null);
+        return;
+      }
+      if (e.key === 'Tab') {
+        // Keep Tab inside the viewer while it is open.
+        const root = innerRef.current;
+        if (!root) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const focusables = Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => !el.hasAttribute('disabled'));
+        if (focusables.length === 0) return;
+        const next = trapIndex(focusables.indexOf(document.activeElement as HTMLElement), focusables.length, e.shiftKey);
+        focusables[next]?.focus();
       }
     };
     document.addEventListener('keydown', onKey, true);
@@ -131,6 +152,7 @@ function UserBubble({ item }: { item: Extract<ChatItem, { type: 'user' }> }) {
         <div className="lightbox" onClick={() => close(open)}>
           <div
             className="lightbox-inner"
+            ref={innerRef}
             role="dialog"
             aria-modal="true"
             aria-label={`Image ${open + 1} of ${images.length}`}
@@ -361,18 +383,51 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showPill, setShowPill] = useState(false);
   const stickRef = useRef(true);
-  const lastKey = items.length > 0 ? `${items.length}:${items[items.length - 1].id}` : 'empty';
+  // Only the tail renders on long transcripts; "Show earlier" reveals one page more.
+  // App keys ChatView by session+node, so a node switch remounts and this initialises fresh.
+  const [shown, setShown] = useState(WINDOW_PAGE);
+  // Pending reveal anchor: while set, stick-to-bottom is suppressed and the anchor
+  // is restored to its viewport position, so a bottom message landing in the same
+  // commit cannot shift the visible content. Keyed lists preserve the anchor node.
+  const anchorRef = useRef<{ el: HTMLElement | null; top: number; scrollTop: number; height: number } | null>(null);
+  const { visible, hiddenCount } = windowItems(items, shown);
+  const lastKey = scrollKey(items);
 
+  // One effect for both triggers: a pending reveal wins over stick-to-bottom.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    const anchor = anchorRef.current;
+    anchorRef.current = null;
+    if (anchor) {
+      if (anchor.el && anchor.el.isConnected) {
+        const nextTop = anchor.el.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        el.scrollTop = anchorScrollTop(anchor.scrollTop, anchor.top, nextTop);
+      } else {
+        el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.height);
+      }
+      return;
+    }
     if (stickRef.current) {
       el.scrollTop = el.scrollHeight;
       setShowPill(false);
     } else {
       setShowPill(true);
     }
-  }, [lastKey]);
+  }, [lastKey, shown]);
+
+  const showEarlier = () => {
+    const el = scrollRef.current;
+    if (el) {
+      // Anchor on the first visible item: prepended items grow above it, while a
+      // bottom message in the same commit grows below it and must not move it.
+      const first = el.querySelector(ITEM_SELECTOR) as HTMLElement | null;
+      anchorRef.current = first
+        ? { el: first, top: first.getBoundingClientRect().top - el.getBoundingClientRect().top, scrollTop: el.scrollTop, height: el.scrollHeight }
+        : { el: null, top: 0, scrollTop: el.scrollTop, height: el.scrollHeight };
+    }
+    setShown((s) => s + WINDOW_PAGE);
+  };
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -394,12 +449,17 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
 
   return (
     <div className="chat-wrap">
-      <div className="chat" role="log" aria-live="polite" ref={scrollRef} onScroll={onScroll}>
+      <div className="chat" role="log" aria-live="off" ref={scrollRef} onScroll={onScroll}>
         <div className="chat-col" style={{ '--lane': orbColor(node, task) } as CSSProperties}>
           {fallbackOf && node.kind === 'main' && onSelectSession && (
             <ContinuedFrom from={fallbackOf} onSelectSession={onSelectSession} />
           )}
-          {trimmed && <p className="chat-trimmed">Earlier activity trimmed</p>}
+          {hiddenCount > 0 && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={showEarlier}>
+              Show earlier ({hiddenCount} hidden)
+            </button>
+          )}
+          {trimmed && hiddenCount === 0 && <p className="chat-trimmed">Earlier activity trimmed</p>}
           {node.prompt && node.kind !== 'main' && (
             <details className="chat-given">
               <summary>What it was given</summary>
@@ -411,7 +471,7 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
               )}
             </details>
           )}
-          {items.map((item) => {
+          {visible.map((item) => {
             if (item.type === 'user') {
               const showTriage = node.kind === 'main' && triage && item.id === firstUserId;
               return (

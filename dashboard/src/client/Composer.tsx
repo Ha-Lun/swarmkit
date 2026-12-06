@@ -8,6 +8,7 @@ import { PauseIcon, SendIcon, StopIcon } from './icons';
 import { AttachButton, AttachDropzone, AttachmentTray } from './AttachmentTray';
 import { appendTranscript, MicButton, useDictation } from './Dictation';
 import { useEnterToSend } from './enterToSend';
+import { loadDraft, saveDraft } from './drafts';
 import { modelLabel } from './format';
 import { SecretsButton, useSecretGuard } from './Secrets';
 import { useSlashMenu } from './SlashMenu';
@@ -161,6 +162,15 @@ interface Props {
   loadCommands: () => Promise<SlashCommandInfo[]>;
 }
 
+/** window.localStorage, or null where reading it throws (blocked storage). */
+function draftStore(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
 export function Composer({ session, git, onSend, onInterrupt, onStop, loadCommands }: Props) {
   const queues = session.runtime === 'opencode' || session.runtime === 'agy';
   const [confirming, setConfirming] = useState(false);
@@ -177,7 +187,29 @@ export function Composer({ session, git, onSend, onInterrupt, onStop, loadComman
       stopRef.current?.focus();
     }
   }, [confirming]);
-  const [text, setText] = useState('');
+  // One draft per session. App keys Composer by session id, so a switch remounts it.
+  const [text, setText] = useState(() => {
+    const store = draftStore();
+    return store ? loadDraft(store, session.id) : '';
+  });
+  const draftRef = useRef(text);
+  draftRef.current = text;
+  const timerRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    timerRef.current = window.setTimeout(() => {
+      const store = draftStore();
+      if (store) saveDraft(store, session.id, text);
+    }, 300);
+    return () => window.clearTimeout(timerRef.current);
+  }, [text, session.id]);
+  useEffect(
+    () => () => {
+      // Flush on unmount so a quick switch inside the debounce window keeps the text.
+      const store = draftStore();
+      if (store) saveDraft(store, session.id, draftRef.current);
+    },
+    [session.id],
+  );
   const ref = useRef<HTMLTextAreaElement>(null);
   const attachments = useAttachments();
   const secretGuard = useSecretGuard(session.cwd, session.id);
@@ -218,6 +250,12 @@ export function Composer({ session, git, onSend, onInterrupt, onStop, loadComman
     void run(() => onSend(t, images, files), () => {
       secretGuard.reset();
       setText('');
+      // Clear synchronously: a pending debounce must not fire after this, and an
+      // unmount before re-render must flush '' rather than the sent text.
+      draftRef.current = '';
+      window.clearTimeout(timerRef.current);
+      const store = draftStore();
+      if (store) saveDraft(store, session.id, '');
       attachments.clear();
     });
   };
