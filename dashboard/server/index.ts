@@ -16,6 +16,7 @@ import {
   checkOrigin,
   cookieValueFor,
   createRateLimiter,
+  crossSiteFetch,
   fleetCookie,
   forwardedHttps,
   hostAllowed,
@@ -681,13 +682,14 @@ async function main(): Promise<void> {
    * but the Origin must match; rate-limited to 10 attempts per minute per address.
    */
   async function handleAuthPost(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!allowAuthAttempt(authAttemptKey(req))) {
-      return sendJson(res, 429, { error: 'too many attempts; try again in a minute' });
-    }
+    // Origin first: a cross-site form post must not use up the owner's attempts.
     if (!checkOrigin(req, 'header')) {
       return sendJson(res, 403, { error: 'cross-origin request rejected' });
     }
-    if (!ownerAllows(req.headers['tailscale-user-login'], fleetOwner, req.socket.remoteAddress)) {
+    if (!allowAuthAttempt(authAttemptKey(req))) {
+      return sendJson(res, 429, { error: 'too many attempts; try again in a minute' });
+    }
+    if (!ownerAllows(req, fleetOwner)) {
       return sendJson(res, 403, { error: 'wrong tailscale user' });
     }
     const body = requireObject(await readJson(req));
@@ -727,7 +729,7 @@ async function main(): Promise<void> {
     if (isApi) {
       const via = checkAuth(req, token);
       if (!via) return sendJson(res, 401, { error: 'unauthorized' });
-      if (!ownerAllows(req.headers['tailscale-user-login'], fleetOwner, req.socket.remoteAddress)) {
+      if (!ownerAllows(req, fleetOwner)) {
         return sendJson(res, 403, { error: 'wrong tailscale user' });
       }
       const method = req.method ?? 'GET';
@@ -746,11 +748,14 @@ async function main(): Promise<void> {
     if (req.method === 'GET' && url.searchParams.has('token')) {
       // Every ?token= request counts against the same limiter as POST /api/auth, before the
       // check, so a correct guess past the limit is not told apart from a wrong one.
+      if (crossSiteFetch(req)) {
+        return sendJson(res, 403, { error: 'open the ?token= link directly, not from another site' });
+      }
       if (!allowAuthAttempt(authAttemptKey(req))) {
         return sendJson(res, 429, { error: 'too many attempts; try again in a minute' });
       }
       const provided = url.searchParams.get('token') ?? '';
-      if (tokenMatches(provided, token) && ownerAllows(req.headers['tailscale-user-login'], fleetOwner, req.socket.remoteAddress)) {
+      if (tokenMatches(provided, token) && ownerAllows(req, fleetOwner)) {
         const rest = new URLSearchParams(url.searchParams);
         rest.delete('token');
         const location = redirectLocation(url.pathname, rest.toString());

@@ -400,7 +400,11 @@ describe('decodePathSegment', () => {
   it('decodes once and turns malformed escapes into a 400', () => {
     expect(decodePathSegment('a%20b')).toBe('a b');
     expect(decodePathSegment('%252e')).toBe('%2e');
+    expect(decodePathSegment('a.b')).toBe('a.b');
     expect(() => decodePathSegment('%E0%A4%A')).toThrow(ValidationError);
+    for (const bad of ['..%2F..%2Ftmp%2Fx', '%2E%2E', '.', 'a%5Cb', 'a%00b']) {
+      expect(() => decodePathSegment(bad)).toThrow(ValidationError);
+    }
     try { decodePathSegment('%'); } catch (err) { expect((err as ValidationError).status).toBe(400); }
   });
 });

@@ -4,6 +4,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { viaProxy } from './hookauth.ts';
 import type { IncomingMessage } from 'node:http';
 
 export interface TokenResult {
@@ -185,19 +186,28 @@ export function checkOrigin(req: IncomingMessage, via: 'header' | 'cookie' | nul
 }
 
 /**
- * When FLEET_OWNER is set, a present tailscale-user-login header must match it.
- * A missing header is allowed only from a loopback peer (local curl; tailscale serve
- * always sets it for tailnet users): a direct LAN/tailnet request to a 0.0.0.0 bind
- * carries no such header and is refused.
+ * When FLEET_OWNER is set, only a loopback peer (tailscale serve, local curl) may pass:
+ * a direct LAN/tailnet request to a 0.0.0.0 bind could spoof tailscale-user-login.
+ * A present login must match the owner. A missing one passes only for a request that
+ * did not come through the proxy (local curl); serve omits the login for tagged devices
+ * and Funnel traffic, and those are refused.
  */
-export function ownerAllows(
-  login: string | string[] | undefined,
-  owner: string | undefined,
-  peer: string | undefined,
-): boolean {
+export function ownerAllows(req: IncomingMessage, owner: string | undefined): boolean {
   if (!owner) return true;
-  if (typeof login !== 'string' || login.length === 0) return isLoopbackPeer(peer);
-  return tokenMatches(login, owner);
+  if (!isLoopbackPeer(req.socket?.remoteAddress)) return false;
+  const login = req.headers['tailscale-user-login'];
+  if (typeof login === 'string' && login.length > 0) return tokenMatches(login, owner);
+  return !viaProxy(req);
+}
+
+/**
+ * True for a ?token= request a browser made on behalf of another site (an <img> or link
+ * on a page the owner visits): it must not burn the owner's login attempts.
+ * A typed URL or bookmark sends Sec-Fetch-Site: none; older clients send nothing.
+ */
+export function crossSiteFetch(req: IncomingMessage): boolean {
+  const site = req.headers['sec-fetch-site'];
+  return site === 'cross-site' || site === 'same-site';
 }
 
 /**

@@ -10,6 +10,7 @@ import {
   checkOrigin,
   cookieValueFor,
   createRateLimiter,
+  crossSiteFetch,
   fleetCookie,
   forwardedHttps,
   hostAllowed,
@@ -332,22 +333,36 @@ describe('checkOrigin', () => {
 });
 
 describe('ownerAllows', () => {
+  const owner = 'me@ts.net';
   it('is permissive when FLEET_OWNER is unset', () => {
-    expect(ownerAllows('anyone@ts.net', undefined, '10.0.0.9')).toBe(true);
+    expect(ownerAllows(peerReq('10.0.0.9', {}), undefined)).toBe(true);
   });
 
-  it('allows a missing tailscale-user-login header only from a loopback peer', () => {
-    expect(ownerAllows(undefined, 'me@ts.net', '127.0.0.1')).toBe(true);
-    expect(ownerAllows(['header'], 'me@ts.net', '::1')).toBe(true); // non-string header value
-    // Direct LAN/tailnet request to a 0.0.0.0 bind: no header, not loopback.
-    expect(ownerAllows(undefined, 'me@ts.net', '100.64.0.7')).toBe(false);
-    expect(ownerAllows('', 'me@ts.net', '192.168.1.20')).toBe(false);
-    expect(ownerAllows(undefined, 'me@ts.net', undefined)).toBe(false);
+  it('refuses every non-loopback peer, even one sending the owner login', () => {
+    expect(ownerAllows(peerReq('192.168.1.20', { 'tailscale-user-login': owner }), owner)).toBe(false);
+    expect(ownerAllows(peerReq('100.64.0.7', {}), owner)).toBe(false);
+    expect(ownerAllows(req({ 'tailscale-user-login': owner }), owner)).toBe(false); // no socket
   });
 
-  it('rejects a differing header and accepts the owner', () => {
-    expect(ownerAllows('other@ts.net', 'me@ts.net', '127.0.0.1')).toBe(false);
-    expect(ownerAllows('me@ts.net', 'me@ts.net', '127.0.0.1')).toBe(true);
+  it('checks a present login from loopback', () => {
+    expect(ownerAllows(peerReq('127.0.0.1', { 'tailscale-user-login': owner }), owner)).toBe(true);
+    expect(ownerAllows(peerReq('127.0.0.1', { 'tailscale-user-login': 'other@ts.net' }), owner)).toBe(false);
+  });
+
+  it('lets a missing login through only for local requests, not proxied ones', () => {
+    expect(ownerAllows(peerReq('::1', {}), owner)).toBe(true); // local curl
+    // tailscale serve omits the login for tagged devices and Funnel traffic.
+    expect(ownerAllows(peerReq('127.0.0.1', { 'x-forwarded-for': '100.64.0.9' }), owner)).toBe(false);
+  });
+});
+
+describe('crossSiteFetch', () => {
+  it('flags cross-site and same-site browser fetches only', () => {
+    expect(crossSiteFetch(req({ 'sec-fetch-site': 'cross-site' }))).toBe(true);
+    expect(crossSiteFetch(req({ 'sec-fetch-site': 'same-site' }))).toBe(true);
+    expect(crossSiteFetch(req({ 'sec-fetch-site': 'none' }))).toBe(false);
+    expect(crossSiteFetch(req({ 'sec-fetch-site': 'same-origin' }))).toBe(false);
+    expect(crossSiteFetch(req({}))).toBe(false);
   });
 });
 

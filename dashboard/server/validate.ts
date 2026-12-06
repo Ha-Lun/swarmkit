@@ -28,11 +28,15 @@ export function validText(raw: unknown, label = 'text'): string {
 
 /** One URL path segment, percent-decoded; a malformed escape is a 400, not a 500. */
 export function decodePathSegment(segment: string): string {
+  let out: string;
   try {
-    return decodeURIComponent(segment);
+    out = decodeURIComponent(segment);
   } catch {
     throw new ValidationError('malformed percent-encoding in path');
   }
+  // Ids and names never carry separators: an encoded %2F must not reach a path join.
+  if (out === '.' || out === '..' || /[/\\\0]/.test(out)) throw new ValidationError('invalid path segment');
+  return out;
 }
 
 /** Optional model id; undefined/null stays undefined, otherwise must match MODEL_RE. */
