@@ -110,22 +110,23 @@ export function tokenMatches(provided: string | undefined, token: string): boole
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function cookieToken(req: IncomingMessage): string | undefined {
+/** Every fleet_token cookie value: a stale one for another port must not shadow the valid one. */
+function cookieTokens(req: IncomingMessage): string[] {
   const raw = req.headers.cookie;
-  if (!raw) return undefined;
+  if (!raw) return [];
+  const out: string[] = [];
   for (const part of raw.split(';')) {
     const eq = part.indexOf('=');
     if (eq === -1) continue;
-    const name = part.slice(0, eq).trim();
-    if (name !== 'fleet_token') continue;
+    if (part.slice(0, eq).trim() !== 'fleet_token') continue;
     try {
       const value = decodeURIComponent(part.slice(eq + 1).trim());
-      return value || undefined;
+      if (value) out.push(value);
     } catch {
-      return undefined;
+      // A malformed value is skipped; another fleet_token cookie may still match.
     }
   }
-  return undefined;
+  return out;
 }
 
 /**
@@ -137,35 +138,81 @@ function cookieToken(req: IncomingMessage): string | undefined {
 export function checkAuth(req: IncomingMessage, token: string): 'header' | 'cookie' | null {
   const header = req.headers['x-fleet-token'];
   if (typeof header === 'string' && tokenMatches(header, token)) return 'header';
-  const cookie = cookieToken(req);
-  if (cookie && tokenMatches(cookie, cookieValueFor(token))) return 'cookie';
+  const derived = cookieValueFor(token);
+  if (cookieTokens(req).some(c => tokenMatches(c, derived))) return 'cookie';
   return null;
+}
+
+/** True only for the literal loopback peer forms; unlike hookauth.isLoopback, never the bound HOST. */
+export function isLoopbackPeer(addr: string | undefined): boolean {
+  const norm = (addr ?? '').toLowerCase();
+  return norm === '127.0.0.1' || norm === '::1' || norm === '::ffff:127.0.0.1';
+}
+
+/**
+ * True when the request reached a local HTTPS proxy (tailscale serve): X-Forwarded-Proto
+ * is trusted only from a loopback peer, and only its first value counts.
+ */
+export function forwardedHttps(req: IncomingMessage): boolean {
+  if (!isLoopbackPeer(req.socket?.remoteAddress)) return false;
+  const raw = req.headers['x-forwarded-proto'];
+  const first = (Array.isArray(raw) ? raw[0] : raw)?.split(',')[0]?.trim().toLowerCase();
+  return first === 'https';
 }
 
 /**
  * CSRF guard for state-changing requests (POST/DELETE). A request without an
  * Origin header (curl, tests) is accepted only when it authenticated with the
  * x-fleet-token header — not with the cookie. With an Origin present, its host
- * must equal the request's Host header.
+ * and effective port must equal the request's Host header (case-insensitive,
+ * default ports normalized); an http: Origin is rejected on a request that came
+ * in over a local HTTPS proxy.
  */
 export function checkOrigin(req: IncomingMessage, via: 'header' | 'cookie' | null = 'header'): boolean {
   const origin = req.headers.origin;
   if (!origin) return via === 'header';
+  const host = req.headers.host;
+  if (typeof host !== 'string' || host.length === 0) return false;
   try {
-    return new URL(origin).host === req.headers.host;
+    const o = new URL(origin);
+    if (o.protocol !== 'http:' && o.protocol !== 'https:') return false;
+    if (o.protocol === 'http:' && forwardedHttps(req)) return false;
+    // Parse Host with the Origin's scheme so an explicit default port (:443/:80) normalizes away.
+    return new URL(`${o.protocol}//${host}`).host === o.host;
   } catch {
     return false;
   }
 }
 
-/** When FLEET_OWNER is set, a present tailscale-user-login header must match it; absent header (local access) is allowed. */
-export function ownerAllows(login: string | string[] | undefined, owner: string | undefined): boolean {
+/**
+ * When FLEET_OWNER is set, a present tailscale-user-login header must match it.
+ * A missing header is allowed only from a loopback peer (local curl; tailscale serve
+ * always sets it for tailnet users): a direct LAN/tailnet request to a 0.0.0.0 bind
+ * carries no such header and is refused.
+ */
+export function ownerAllows(
+  login: string | string[] | undefined,
+  owner: string | undefined,
+  peer: string | undefined,
+): boolean {
   if (!owner) return true;
-  if (typeof login !== 'string' || login.length === 0) return true;
+  if (typeof login !== 'string' || login.length === 0) return isLoopbackPeer(peer);
   return tokenMatches(login, owner);
 }
 
-/** Fixed-window rate limiter: `limit` attempts per key per window (POST /api/auth). */
+/**
+ * Rate-limit bucket for token guesses. Behind tailscale serve every peer is 127.0.0.1,
+ * so a loopback request is keyed by its Tailscale login (set by the proxy) instead;
+ * from any other peer the header is client-controlled and the address is used.
+ */
+export function authAttemptKey(req: IncomingMessage): string {
+  const peer = req.socket?.remoteAddress ?? 'unknown';
+  const login = req.headers['tailscale-user-login'];
+  if (isLoopbackPeer(peer) && typeof login === 'string' && login.length > 0) return `ts:${login}`;
+  return `ip:${peer}`;
+}
+
+/** Fixed-window rate limiter: `limit` attempts per key per window (POST /api/auth, ?token=). */
 export function createRateLimiter(
   limit: number,
   windowMs: number,

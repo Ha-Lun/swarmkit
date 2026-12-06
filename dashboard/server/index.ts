@@ -11,11 +11,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ViteDevServer } from 'vite';
 import {
   allowedHosts,
+  authAttemptKey,
   checkAuth,
   checkOrigin,
   cookieValueFor,
   createRateLimiter,
   fleetCookie,
+  forwardedHttps,
   hostAllowed,
   loadToken,
   ownerAllows,
@@ -36,7 +38,7 @@ import { SdkSessions, SessionError } from './sdk/sessions.ts';
 import { triageStartBody } from './triage.ts';
 import { createLimitHandler } from './fallback.ts';
 import { deleteSecret, listSecrets, putSecret, redactAll, redactServerEvent } from './secrets.ts';
-import { validAttachmentTotals, validFiles, validImages, validMessageText, validRuntime, validRuntimeAgent, validRuntimeEffort, validRuntimeModel, validText, ValidationError } from './validate.ts';
+import { validAttachmentTotals, validFiles, validImages, validMessageText, validRuntime, validRuntimeAgent, validRuntimeEffort, validRuntimeModel, validText, ValidationError, decodePathSegment, MAX_TEXT } from './validate.ts';
 import { imageEtag, readImage } from './images.ts';
 import {
   downloadHeaders,
@@ -56,7 +58,7 @@ import { createRemoteControls } from './remotecontrol.ts';
 import { sendTerminalMessage, TerminalInjectError } from './terminalinject.ts';
 import { ClaudeHookBridge, Presence, removeClaudeHookFile, startClaudeHookServer, writeClaudeHookFile } from './claudehook.ts';
 import type { HookSocketServer } from './claudehook.ts';
-import { isLoopback } from './hookauth.ts';
+import { isLoopback, viaProxy } from './hookauth.ts';
 import type { AgentNode, PermissionDecisionBody, PushEvents, ResumeSessionBody, RuntimesResponse, SendMessageBody, ServerEvent, SessionSummary, StartSessionBody } from '../src/shared/types.ts';
 
 const HOST = process.env.HOST || '127.0.0.1';
@@ -184,6 +186,7 @@ function validateDecisionBody(body: unknown): PermissionDecisionBody {
   }
   if (raw.message !== undefined) {
     if (typeof raw.message !== 'string') throw new HttpError(400, 'message must be a string');
+    if (raw.message.length > MAX_TEXT) throw new HttpError(400, `message must be at most ${MAX_TEXT} characters`);
     out.message = raw.message;
   }
   if (raw.answers !== undefined) {
@@ -418,7 +421,7 @@ async function main(): Promise<void> {
 
   /** POST /api/sessions/:id/restart: restart a page-owned Claude session's process on the same id. */
   async function restartSession(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> {
-    const raw = requireObject(await readJson(req, MAX_IMAGE_BODY));
+    const raw = requireObject(await readJson(req));
     try {
       const sessionId = await sdk.restart(id, { text: raw.text as string | undefined });
       return sendJson(res, 200, { sessionId });
@@ -432,14 +435,8 @@ async function main(): Promise<void> {
 
   /** GET /api/sessions/:id/images/:name: a stored pasted image of a known session. */
   async function serveImage(req: IncomingMessage, res: ServerResponse, id: string, name: string): Promise<void> {
-    let sessionId: string;
-    let imageName: string;
-    try {
-      sessionId = decodeURIComponent(id);
-      imageName = decodeURIComponent(name);
-    } catch {
-      return sendJson(res, 404, { error: 'image not found' });
-    }
+    const sessionId = id;
+    const imageName = name;
     const image = sdk.owns(sessionId) || watcher.fileInfo(sessionId) ? await readImage(sessionId, imageName) : undefined;
     if (!image) return sendJson(res, 404, { error: 'image not found' });
     // Numbering restarts after eviction, so revalidate every time instead of caching by URL.
@@ -463,12 +460,7 @@ async function main(): Promise<void> {
 
   /** Page session (sdk) or terminal session (watcher) behind an artifacts route; unknown -> undefined. */
   async function artifactSession(id: string): Promise<{ id: string; cwd: string; paths: string[] } | undefined> {
-    let sessionId: string;
-    try {
-      sessionId = decodeURIComponent(id);
-    } catch {
-      return undefined;
-    }
+    const sessionId = id;
     if (sdk.owns(sessionId)) {
       const file = sdk.fileInfo(sessionId)!;
       return { id: sessionId, cwd: file.cwd, paths: sdk.writtenPaths(sessionId) ?? [] };
@@ -520,12 +512,7 @@ async function main(): Promise<void> {
   /** GET|HEAD /api/sessions/:id/artifacts/:name: one published file (attachment). */
   async function servePublished(req: IncomingMessage, res: ServerResponse, id: string, name: string): Promise<void> {
     const session = await artifactSession(id);
-    let fileName: string;
-    try {
-      fileName = decodeURIComponent(name);
-    } catch {
-      return sendJson(res, 404, { error: 'file not found' });
-    }
+    const fileName = name;
     if (!session || !validArtifactName(fileName)) return sendJson(res, 404, { error: 'file not found' });
     const dir = await plainStoreDir(session.id);
     if (!dir) return sendJson(res, 404, { error: 'file not found' });
@@ -580,7 +567,7 @@ async function main(): Promise<void> {
     if (typeof secret !== 'string' || secret.length === 0) {
       return sendJson(res, 403, { error: 'missing hook secret' });
     }
-    if (!isLoopback(req.socket.remoteAddress, HOST)) {
+    if (!isLoopback(req.socket.remoteAddress, HOST) || viaProxy(req)) {
       return sendJson(res, 403, { error: 'forbidden' });
     }
     const contentType = req.headers['content-type'];
@@ -608,7 +595,7 @@ async function main(): Promise<void> {
     res.on('close', () => {
       if (!res.writableEnded) closer.abort();
     });
-    const out = await sdk.handleAgyHook(decodeURIComponent(id), secret, parsed, closer.signal);
+    const out = await sdk.handleAgyHook(decodePathSegment(id), secret, parsed, closer.signal);
     return sendJson(res, out.status, out.json);
   }
 
@@ -694,12 +681,14 @@ async function main(): Promise<void> {
    * but the Origin must match; rate-limited to 10 attempts per minute per address.
    */
   async function handleAuthPost(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const remote = req.socket.remoteAddress ?? 'unknown';
-    if (!allowAuthAttempt(remote)) {
+    if (!allowAuthAttempt(authAttemptKey(req))) {
       return sendJson(res, 429, { error: 'too many attempts; try again in a minute' });
     }
     if (!checkOrigin(req, 'header')) {
       return sendJson(res, 403, { error: 'cross-origin request rejected' });
+    }
+    if (!ownerAllows(req.headers['tailscale-user-login'], fleetOwner, req.socket.remoteAddress)) {
+      return sendJson(res, 403, { error: 'wrong tailscale user' });
     }
     const body = requireObject(await readJson(req));
     const provided = body.token;
@@ -707,7 +696,7 @@ async function main(): Promise<void> {
       return sendJson(res, 401, { error: 'invalid token' });
     }
     // Behind an HTTPS proxy (e.g. tailscale serve) the cookie must be marked Secure.
-    const secure = req.headers['x-forwarded-proto'] === 'https';
+    const secure = forwardedHttps(req);
     res.setHeader('Set-Cookie', fleetCookie(cookieValueFor(token), secure));
     return sendJson(res, 200, { ok: true });
   }
@@ -738,7 +727,7 @@ async function main(): Promise<void> {
     if (isApi) {
       const via = checkAuth(req, token);
       if (!via) return sendJson(res, 401, { error: 'unauthorized' });
-      if (!ownerAllows(req.headers['tailscale-user-login'], fleetOwner)) {
+      if (!ownerAllows(req.headers['tailscale-user-login'], fleetOwner, req.socket.remoteAddress)) {
         return sendJson(res, 403, { error: 'wrong tailscale user' });
       }
       const method = req.method ?? 'GET';
@@ -755,12 +744,17 @@ async function main(): Promise<void> {
 
     // First visit with ?token=<valid>: hand out the derived cookie and drop the token from the URL.
     if (req.method === 'GET' && url.searchParams.has('token')) {
+      // Every ?token= request counts against the same limiter as POST /api/auth, before the
+      // check, so a correct guess past the limit is not told apart from a wrong one.
+      if (!allowAuthAttempt(authAttemptKey(req))) {
+        return sendJson(res, 429, { error: 'too many attempts; try again in a minute' });
+      }
       const provided = url.searchParams.get('token') ?? '';
-      if (tokenMatches(provided, token)) {
+      if (tokenMatches(provided, token) && ownerAllows(req.headers['tailscale-user-login'], fleetOwner, req.socket.remoteAddress)) {
         const rest = new URLSearchParams(url.searchParams);
         rest.delete('token');
         const location = redirectLocation(url.pathname, rest.toString());
-        const secure = req.headers['x-forwarded-proto'] === 'https';
+        const secure = forwardedHttps(req);
         res.writeHead(302, {
           'Set-Cookie': fleetCookie(cookieValueFor(token), secure),
           Location: location,
@@ -779,7 +773,8 @@ async function main(): Promise<void> {
   }
 
   async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
-    const parts = url.pathname.split('/').filter(Boolean); // ['api', resource, ...]
+    // ['api', resource, ...], each segment percent-decoded once (malformed -> 400).
+    const parts = url.pathname.split('/').filter(Boolean).map(decodePathSegment);
     const method = req.method ?? 'GET';
 
     if (url.pathname === '/api/runtimes') {
@@ -925,14 +920,7 @@ async function main(): Promise<void> {
 
     if (parts[1] === 'workers' && parts.length === 6 && parts[5] === 'log') {
       if (method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
-      const seg = (i: number): string => {
-        try {
-          return decodeURIComponent(parts[i] ?? '');
-        } catch {
-          return parts[i] ?? '';
-        }
-      };
-      const lines = await registry.log(seg(2), seg(3), seg(4));
+      const lines = await registry.log(parts[2] ?? '', parts[3] ?? '', parts[4] ?? '');
       if (!lines) return sendJson(res, 404, { error: 'worker log not found' });
       return sendJson(res, 200, redactAll({ lines }));
     }
@@ -1096,6 +1084,10 @@ async function main(): Promise<void> {
   // The first list() answers with the live-registry holders: populate them before serving.
   await watcher.ready();
 
+  server.once('error', err => {
+    console.error(`SwarmKit: cannot listen on ${HOST}:${PORT}: ${err.message}`);
+    process.exit(1);
+  });
   server.listen(PORT, HOST, () => {
     const shown = HOST === '0.0.0.0' ? 'localhost' : HOST;
     console.log(`SwarmKit: http://${shown}:${PORT}`);

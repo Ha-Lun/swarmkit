@@ -5,12 +5,15 @@ import type { IncomingMessage } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   allowedHosts,
+  authAttemptKey,
   checkAuth,
   checkOrigin,
   cookieValueFor,
   createRateLimiter,
   fleetCookie,
+  forwardedHttps,
   hostAllowed,
+  isLoopbackPeer,
   loadToken,
   ownerAllows,
   redirectLocation,
@@ -24,6 +27,10 @@ const HEADER_AUTH = { 'x-fleet-token': TOKEN };
 
 function req(headers: Record<string, string>): IncomingMessage {
   return { headers } as unknown as IncomingMessage;
+}
+
+function peerReq(remoteAddress: string, headers: Record<string, string>): IncomingMessage {
+  return { headers, socket: { remoteAddress } } as unknown as IncomingMessage;
 }
 
 function withXdg(dir: string): void {
@@ -263,6 +270,12 @@ describe('checkAuth', () => {
     expect(tokenMatches(undefined, TOKEN)).toBe(false);
   });
 
+  it('accepts a matching fleet_token cookie even after a stale one', () => {
+    expect(checkAuth(req({ cookie: `fleet_token=stale; fleet_token=${DERIVED}` }), TOKEN)).toBe('cookie');
+    expect(checkAuth(req({ cookie: `fleet_token=%E0%A4%A; fleet_token=${DERIVED}` }), TOKEN)).toBe('cookie');
+    expect(checkAuth(req({ cookie: 'fleet_token=a; fleet_token=b' }), TOKEN)).toBe(null);
+  });
+
   it('rejects wrong or missing tokens', () => {
     expect(checkAuth(req({ 'x-fleet-token': 'wrong' }), TOKEN)).toBe(null);
     expect(checkAuth(req({ cookie: 'fleet_token=wrong' }), TOKEN)).toBe(null);
@@ -290,6 +303,26 @@ describe('checkOrigin', () => {
     expect(checkOrigin(req({ origin: 'not a url', host: 'localhost:4317' }))).toBe(false);
   });
 
+  it('normalizes host case and explicit default ports', () => {
+    expect(checkOrigin(req({ origin: 'https://myhost.ts.net', host: 'MyHost.ts.net:443' }))).toBe(true);
+    expect(checkOrigin(req({ origin: 'http://localhost', host: 'localhost:80' }))).toBe(true);
+    expect(checkOrigin(req({ origin: 'https://myhost.ts.net', host: 'myhost.ts.net:80' }))).toBe(false);
+  });
+
+  it('rejects an http: Origin on a request that came through a local HTTPS proxy', () => {
+    expect(checkOrigin(peerReq('127.0.0.1', {
+      origin: 'http://myhost.ts.net', host: 'myhost.ts.net', 'x-forwarded-proto': 'https',
+    }))).toBe(false);
+    expect(checkOrigin(peerReq('127.0.0.1', {
+      origin: 'https://myhost.ts.net', host: 'myhost.ts.net', 'x-forwarded-proto': 'https',
+    }))).toBe(true);
+  });
+
+  it('rejects non-http origins and a missing Host', () => {
+    expect(checkOrigin(req({ origin: 'null', host: 'localhost:4317' }))).toBe(false);
+    expect(checkOrigin(req({ origin: 'http://localhost:4317' }))).toBe(false);
+  });
+
   it('allows the Host/Origin pair behind tailscale serve (same ts.net host and port)', () => {
     expect(checkOrigin(req({
       origin: 'https://ll-server.tail3e28e1.ts.net:4317',
@@ -300,17 +333,50 @@ describe('checkOrigin', () => {
 
 describe('ownerAllows', () => {
   it('is permissive when FLEET_OWNER is unset', () => {
-    expect(ownerAllows('anyone@ts.net', undefined)).toBe(true);
+    expect(ownerAllows('anyone@ts.net', undefined, '10.0.0.9')).toBe(true);
   });
 
-  it('allows requests without the tailscale-user-login header (local access)', () => {
-    expect(ownerAllows(undefined, 'me@ts.net')).toBe(true);
-    expect(ownerAllows(['header'], 'me@ts.net')).toBe(true); // non-string header value
+  it('allows a missing tailscale-user-login header only from a loopback peer', () => {
+    expect(ownerAllows(undefined, 'me@ts.net', '127.0.0.1')).toBe(true);
+    expect(ownerAllows(['header'], 'me@ts.net', '::1')).toBe(true); // non-string header value
+    // Direct LAN/tailnet request to a 0.0.0.0 bind: no header, not loopback.
+    expect(ownerAllows(undefined, 'me@ts.net', '100.64.0.7')).toBe(false);
+    expect(ownerAllows('', 'me@ts.net', '192.168.1.20')).toBe(false);
+    expect(ownerAllows(undefined, 'me@ts.net', undefined)).toBe(false);
   });
 
   it('rejects a differing header and accepts the owner', () => {
-    expect(ownerAllows('other@ts.net', 'me@ts.net')).toBe(false);
-    expect(ownerAllows('me@ts.net', 'me@ts.net')).toBe(true);
+    expect(ownerAllows('other@ts.net', 'me@ts.net', '127.0.0.1')).toBe(false);
+    expect(ownerAllows('me@ts.net', 'me@ts.net', '127.0.0.1')).toBe(true);
+  });
+});
+
+describe('isLoopbackPeer', () => {
+  it('accepts only literal loopback forms', () => {
+    expect(isLoopbackPeer('127.0.0.1')).toBe(true);
+    expect(isLoopbackPeer('::1')).toBe(true);
+    expect(isLoopbackPeer('::ffff:127.0.0.1')).toBe(true);
+    expect(isLoopbackPeer('10.0.0.5')).toBe(false);
+    expect(isLoopbackPeer(undefined)).toBe(false);
+  });
+});
+
+describe('forwardedHttps', () => {
+  it('trusts x-forwarded-proto only from loopback, first value only', () => {
+    expect(forwardedHttps(peerReq('127.0.0.1', { 'x-forwarded-proto': 'https' }))).toBe(true);
+    expect(forwardedHttps(peerReq('127.0.0.1', { 'x-forwarded-proto': 'HTTPS, http' }))).toBe(true);
+    expect(forwardedHttps(peerReq('127.0.0.1', { 'x-forwarded-proto': 'http, https' }))).toBe(false);
+    expect(forwardedHttps(peerReq('192.168.1.20', { 'x-forwarded-proto': 'https' }))).toBe(false);
+    expect(forwardedHttps(peerReq('127.0.0.1', {}))).toBe(false);
+  });
+});
+
+describe('authAttemptKey', () => {
+  it('keys loopback requests by tailscale login and others by address', () => {
+    expect(authAttemptKey(peerReq('127.0.0.1', { 'tailscale-user-login': 'a@ts.net' }))).toBe('ts:a@ts.net');
+    expect(authAttemptKey(peerReq('127.0.0.1', {}))).toBe('ip:127.0.0.1');
+    // A non-loopback client can't pick its own bucket by sending the header.
+    expect(authAttemptKey(peerReq('10.0.0.9', { 'tailscale-user-login': 'x@ts.net' }))).toBe('ip:10.0.0.9');
   });
 });
 

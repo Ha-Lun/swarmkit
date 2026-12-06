@@ -12,8 +12,8 @@ import type { QueryFn } from '../server/sdk/sessions';
 import type { AcpOptions } from '../server/runtimes/acp';
 import type { AgyOptions } from '../server/runtimes/agy';
 import { RUNTIME_MODELS } from '../src/shared/types';
-import { validRuntime, validRuntimeAgent, validRuntimeEffort, validRuntimeModel } from '../server/validate.ts';
-import { isLoopback } from '../server/hookauth.ts';
+import { decodePathSegment, MAX_TEXT, validRuntime, validRuntimeAgent, validRuntimeEffort, validRuntimeModel, validText, ValidationError } from '../server/validate.ts';
+import { isLoopback, viaProxy } from '../server/hookauth.ts';
 
 // Same minimal tree fake as sessions.test.ts (that checkout's reducer stub throws).
 vi.mock('../server/model/reducer.ts', async importOriginal => {
@@ -375,5 +375,32 @@ describe('isLoopback', () => {
     expect(isLoopback('10.0.0.6', '10.0.0.5')).toBe(false);
     expect(isLoopback(undefined, '127.0.0.1')).toBe(false);
     expect(isLoopback('', '127.0.0.1')).toBe(false);
+  });
+});
+
+describe('viaProxy', () => {
+  it('flags requests carrying reverse-proxy headers', () => {
+    expect(viaProxy({ headers: { 'x-swarmkit-hook': 's' } })).toBe(false);
+    expect(viaProxy({ headers: { 'x-forwarded-for': '100.64.0.2' } })).toBe(true);
+    expect(viaProxy({ headers: { 'x-forwarded-proto': 'https' } })).toBe(true);
+    expect(viaProxy({ headers: { forwarded: 'for=1.2.3.4' } })).toBe(true);
+    expect(viaProxy({ headers: { 'tailscale-user-login': 'a@ts.net' } })).toBe(true);
+  });
+});
+
+describe('validText byte cap', () => {
+  it('counts UTF-8 bytes, not UTF-16 units', () => {
+    expect(validText('a'.repeat(MAX_TEXT), 'prompt')).toHaveLength(MAX_TEXT);
+    // 40k three-byte chars = 120k bytes, under MAX_TEXT in .length.
+    expect(() => validText('\u20ac'.repeat(40_000), 'prompt')).toThrow(ValidationError);
+  });
+});
+
+describe('decodePathSegment', () => {
+  it('decodes once and turns malformed escapes into a 400', () => {
+    expect(decodePathSegment('a%20b')).toBe('a b');
+    expect(decodePathSegment('%252e')).toBe('%2e');
+    expect(() => decodePathSegment('%E0%A4%A')).toThrow(ValidationError);
+    try { decodePathSegment('%'); } catch (err) { expect((err as ValidationError).status).toBe(400); }
   });
 });

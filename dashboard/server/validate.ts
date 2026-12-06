@@ -19,10 +19,20 @@ export function validText(raw: unknown, label = 'text'): string {
   if (typeof raw !== 'string' || raw.trim().length === 0) {
     throw new ValidationError(`${label} must be a non-empty string`);
   }
-  if (raw.length > MAX_TEXT) {
-    throw new ValidationError(`${label} must be at most ${MAX_TEXT} characters`);
+  // Bytes, not UTF-16 units: agy gets the prompt as one argv element (Linux caps those at 128 KiB).
+  if (raw.length > MAX_TEXT || Buffer.byteLength(raw, 'utf8') > MAX_TEXT) {
+    throw new ValidationError(`${label} must be at most ${MAX_TEXT} bytes`);
   }
   return raw;
+}
+
+/** One URL path segment, percent-decoded; a malformed escape is a 400, not a 500. */
+export function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    throw new ValidationError('malformed percent-encoding in path');
+  }
 }
 
 /** Optional model id; undefined/null stays undefined, otherwise must match MODEL_RE. */

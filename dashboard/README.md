@@ -74,7 +74,7 @@ per minute per address) to get the cookie.
 | `HOST`         | `127.0.0.1`                                                                | Bind address (`0.0.0.0` also prints LAN URLs)                 |
 | `FLEET_TOKEN`  | stored at `$XDG_CONFIG_HOME/swarmkit/token` (default `~/.config/swarmkit/token`, dir `0700`, file `0600`) | Shared token; must be **≥ 32 chars** when set |
 | `FLEET_HOSTS`  | `127.0.0.1:<PORT>,localhost:<PORT>,ll-server.tail3e28e1.ts.net:<PORT>`      | Comma-separated Host allowlist; other Hosts get `421`         |
-| `FLEET_OWNER`  | unset                                                                      | When set, requests carrying a different `tailscale-user-login` header are rejected with `403` (requests without the header, i.e. local access, pass) |
+| `FLEET_OWNER`  | unset                                                                      | When set, requests carrying a different `tailscale-user-login` header are rejected with `403`. A request without the header passes only from a loopback peer (local curl, or `tailscale serve`, which always sets it), so with a direct `HOST=0.0.0.0` LAN bind every LAN request is refused |
 
 A legacy `dashboard/.data/token` is migrated to `$XDG_CONFIG_HOME/swarmkit/token`
 on start (the old file is deleted). The same one-time move applies to the previous
