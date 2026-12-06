@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 _loader = SourceFileLoader("agy_task_tested", str(HERE / "agy-task"))
@@ -682,6 +683,20 @@ class WorkerCmdlineTests(unittest.TestCase):
         self.assertFalse(agy_task.worker_cmdline_match(b"vim agy-task-notes\0"))
         self.assertFalse(agy_task.worker_cmdline_match(b"/usr/bin/python3\0vim\0"))
 
+    def test_interpreter_flags_skipped(self):
+        self.assertTrue(agy_task.worker_cmdline_match(b"python3\0-I\0/p/agy-task\0start\0"))
+        self.assertTrue(agy_task.worker_cmdline_match(b"python3\0-u\0/p/agy-task\0start\0"))
+        self.assertTrue(agy_task.worker_cmdline_match(b"python3\0-W\0ignore\0/p/opencode-task\0"))
+        self.assertTrue(agy_task.worker_cmdline_match(b"python3\0-X\0x\0/p/agy-task\0"))
+        self.assertTrue(agy_task.worker_cmdline_match(b"python3\0--check-hash-based-pycs\0always\0/p/agy-task\0"))
+        self.assertTrue(agy_task.worker_cmdline_match(b"python3\0--\0/p/agy-task\0"))
+
+    def test_no_script_is_not_a_worker(self):
+        self.assertFalse(agy_task.worker_cmdline_match(b"python3\0-c\0x\0"))
+        self.assertFalse(agy_task.worker_cmdline_match(b"python3\0-m\0agy-task\0"))
+        self.assertFalse(agy_task.worker_cmdline_match(b"python3\0-I\0"))
+        self.assertFalse(agy_task.worker_cmdline_match(b"python3\0"))
+
     def test_empty_rejected(self):
         self.assertFalse(agy_task.worker_cmdline_match(b""))
 
@@ -698,6 +713,14 @@ class QuietDenialTests(unittest.TestCase):
         log = self.log("/wt/.agents/hooks.json", "/wt/.agents/agents/x/agent.md",
                         "/wt/AGENTS.md", "/wt/.git/config")
         self.assertEqual(agy_task.count_quiet(log), 1)
+
+    def test_dotdot_escape_counts(self):
+        # the gate logs raw paths: .agents/../.git/x is really .git, not auto-quiet
+        self.assertFalse(agy_task.is_auto_quiet("/wt/.agents/../.git/config"))
+        self.assertEqual(agy_task.count_quiet(self.log("/wt/.agents/../.git/config")), 1)
+        self.assertFalse(agy_task.is_auto_quiet("/wt/.agents"))
+        self.assertTrue(agy_task.is_auto_quiet("/wt/.agents/hooks.json"))
+        self.assertTrue(agy_task.is_auto_quiet("/wt/.agents/../AGENTS.md"))
 
     def test_quiet_blocks_commit(self):
         log = self.log(*[f"/wt/.git/f{i}" for i in range(5)])
@@ -744,6 +767,33 @@ class GlobalLockTests(unittest.TestCase):
                 else:
                     os.environ["HOME"] = old_home
 
+    def test_fd_closed_on_uid_mismatch_exit(self):
+        # sys.exit() is not an OSError: the fd must still be closed
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / ".swarmkit-task.lock").write_text("x")
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                real_close, real_stat = os.close, os.stat
+                st = real_stat(Path(home) / ".swarmkit-task.lock")
+                wrong = mock.Mock()
+                wrong.st_mode, wrong.st_uid = st.st_mode, st.st_uid + 1
+                closed = []
+                with mock.patch.object(os, "fstat", return_value=wrong), \
+                        mock.patch.object(os, "close", side_effect=lambda fd: closed.append(fd) or real_close(fd)):
+                    with self.assertRaises(SystemExit):
+                        agy_task.open_global_lock()
+                self.assertEqual(len(closed), 1)
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+
+    def test_open_uses_nonblock(self):
+        src = Path(HERE / "agy-task").read_text()
+        self.assertIn("os.O_NONBLOCK", src.split("def open_global_lock")[1].split("def main")[0])
+
 
 class StartOrderTests(unittest.TestCase):
     def test_prompt_read_before_lock(self):
@@ -758,6 +808,12 @@ class StartOrderTests(unittest.TestCase):
 
     def test_overlay_denies_textconv(self):
         self.assertIn("git * --text*", str(agy_task.OPENCODE_OVERLAY["permission"]["bash"]))
+
+    def test_base_resolved_before_mkdir(self):
+        src = Path(HERE / "agy-task").read_text()
+        start = src.index('if a.cmd == "start":')
+        self.assertLess(src.index('base = sh("git", "rev-parse", a.base', start),
+                        src.index("task.mkdir", start))
 
 
 if __name__ == "__main__":

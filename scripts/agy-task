@@ -1517,14 +1517,31 @@ CLI = BACKEND["cli"]
 
 def worker_cmdline_match(cmdline):
     """True if a /proc/<pid>/cmdline belongs to a task wrapper: the basename of
-    argv[0] (or of argv[1] when argv[0] is a python interpreter) is exactly a
-    BACKENDS key (agy-task / opencode-task), not a substring of the cmdline."""
+    argv[0] is exactly a BACKENDS key (agy-task / opencode-task). When argv[0]
+    is a python interpreter, interpreter flags are skipped first: single-token
+    flags starting with `-`; `-W`, `-X` and `--check-hash-based-pycs` consume
+    the next token too; `-c` and `-m` mean no script (False); `--` ends flags."""
     parts = [p for p in cmdline.split(b"\0") if p]
     if not parts:
         return False
     first = os.path.basename(parts[0].decode(errors="replace"))
-    if re.fullmatch(r"python[\d.]*", first) and len(parts) > 1:
-        first = os.path.basename(parts[1].decode(errors="replace"))
+    if re.fullmatch(r"python[\d.]*", first):
+        i = 1
+        while i < len(parts):
+            arg = parts[i].decode(errors="replace")
+            if arg == "--":
+                i += 1
+                break
+            if arg in ("-c", "-m"):
+                return False
+            if not arg.startswith("-") or arg == "-":
+                break
+            i += 1
+            if arg in ("-W", "-X", "--check-hash-based-pycs"):
+                i += 1  # the flag's value
+        if i >= len(parts):
+            return False
+        return os.path.basename(parts[i].decode(errors="replace")) in BACKENDS
     return first in BACKENDS
 
 
@@ -1746,8 +1763,9 @@ def banner(task, o, resume_id):
 def is_auto_quiet(target):
     """Agy's own startup reads inside its customization dir (hooks.json, overlay
     agents) and the root rules files: not worker probing, so not counted toward
-    the quiet-denial limit. The directory listing itself still counts."""
-    low = target.lower()
+    the quiet-denial limit. The directory listing itself still counts. The gate
+    logs raw paths, so normalize first: `.agents/../.git/x` is really .git."""
+    low = os.path.normpath(target).lower()
     base = low.rsplit("/", 1)[-1]
     if base in ("agents.md", "gemini.md"):
         return True
@@ -2026,22 +2044,23 @@ def task_cap():
 
 def open_global_lock():
     """The global slot lock, never through a symlink and only our own regular
-    file (like the lane cache lock): O_NOFOLLOW|O_CREAT, then uid/type check."""
+    file (like the lane cache lock): O_NOFOLLOW|O_CREAT, then uid/type check.
+    O_NONBLOCK so opening a FIFO never hangs (flock is separate)."""
     path = Path.home() / ".swarmkit-task.lock"
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
     except OSError as e:
         sys.exit(f"{PROG}: cannot open {path}: {e}")
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
             sys.exit(f"{PROG}: {path} is not a regular file of ours; remove it or check its owner")
-    except OSError as e:
+    except BaseException:
         try:
             os.close(fd)
         except OSError:
             pass
-        sys.exit(f"{PROG}: cannot check {path}: {e}")
+        raise
     return os.fdopen(fd, "a")
 
 
@@ -2224,12 +2243,12 @@ def main():
     if a.cmd == "start":
         if task.exists():
             sys.exit(f"{PROG}: {task} exists; pick another slug or run clean")
+        base = sh("git", "rev-parse", a.base, cwd=here)  # before mkdir: a bad base must not leave a stray task dir
         try:
             task.mkdir(parents=True)
         except FileExistsError:
             sys.exit(f"{PROG}: {task} exists; pick another slug or run clean")
         claim(task)
-        base = sh("git", "rev-parse", a.base, cwd=here)
         (task / "base").write_text(base)
         try:
             sh("git", "-c", "worktree.useRelativePaths=false", "worktree", "add", "-q", "-b", branch,

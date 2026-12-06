@@ -119,6 +119,13 @@ class HookTest(unittest.TestCase):
         self.assertIsNone(steer.note({"claude": {"fiveHour": {"utilization": True}}}))
         self.assertIsNone(steer.note({}))
 
+    def test_null_lanes_do_not_crash(self):
+        self.assertEqual(steer.worker_lanes({"agy": None, "opencode": None}), [])
+        self.assertEqual(steer.worker_lanes({"agy": None, "opencode": None}, now=0), [])
+        text = steer.note({"claude": {"fiveHour": {"utilization": 95}, "sevenDay": {"utilization": 95}},
+                           "agy": None, "opencode": None})
+        self.assertIsNotNone(text)
+
 
 class LaneAgreementTests(unittest.TestCase):
     """usage-steer's headroom math and group set must agree with agy-task's lane_state."""

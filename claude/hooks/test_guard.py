@@ -37,6 +37,8 @@ class LeadBash(unittest.TestCase):
             "timeout 5 npm test",
             "echo system spawn",
             "grep -rn system src | head",
+            "python3 -c \"import platform; print(platform.system())\"",
+            "python3 -c \"import json; print(1)\" && agy-task start s - <<'EOF2'\nFix subprocess timeout\nEOF2",
         ]:
             self.assertIsNone(lead(cmd), cmd)
 
@@ -50,6 +52,7 @@ class LeadBash(unittest.TestCase):
             "python3 -c \"import shutil; shutil.rmtree('src')\"",
             "ruby -e 'File.delete(\"src/a.js\")'",
             "ruby -e 'system(\"rm src/a.js\")'",
+            "perl -e 'system(\"rm src/a.js\")'",
             "cat > src/a.js <<'EOF'\nconst x = 1;\nEOF",
             "echo hi >> README.md",
             "printf 'x' &> out.txt",

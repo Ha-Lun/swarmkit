@@ -112,10 +112,10 @@ def worker_lanes(report, now=None):
     import time as _time
     now = _time.time() if now is None else now
     lanes = []
-    h, blocked = lane_headroom(report.get("agy", {}).get("limits"), AGY_LENGTHS, now, group="Gemini")
+    h, blocked = lane_headroom((report.get("agy") or {}).get("limits"), AGY_LENGTHS, now, group="Gemini")
     if h is not None:
         lanes.append(("agy", 100 if blocked else round((1 - h) * 100)))
-    h, blocked = lane_headroom(report.get("opencode", {}).get("limits"), GO_LENGTHS, now)
+    h, blocked = lane_headroom((report.get("opencode") or {}).get("limits"), GO_LENGTHS, now)
     if h is not None:
         lanes.append(("OpenCode", 100 if blocked else round((1 - h) * 100)))
     return lanes
