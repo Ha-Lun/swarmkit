@@ -12,17 +12,18 @@ let claudeProc: ChildProcess | undefined;
 let claudePid = 0;
 
 beforeAll(async () => {
-  claudeProc = spawn(
+  const proc = spawn(
     process.execPath,
     ['-e', 'console.log("ready"); setInterval(() => {}, 60_000);', '/claude'],
     { stdio: ['ignore', 'pipe', 'ignore'] },
   );
   await new Promise<void>((resolve, reject) => {
-    claudeProc.stdout!.once('data', () => resolve());
-    claudeProc.once('error', reject);
-    claudeProc.once('exit', (code) => reject(new Error(`helper exited ${code}`)));
+    proc.stdout!.once('data', () => resolve());
+    proc.once('error', reject);
+    proc.once('exit', (code) => reject(new Error(`helper exited ${code}`)));
   });
-  claudePid = claudeProc.pid!;
+  claudeProc = proc;
+  claudePid = proc.pid!;
 });
 
 afterAll(() => {

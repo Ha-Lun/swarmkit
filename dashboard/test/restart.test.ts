@@ -1,8 +1,9 @@
 // Restart endpoint tests: a fresh resumed query on the same id, with or without a next turn.
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentNode, AgentNodeHead, ServerEvent } from '../src/shared/types';
 import type { SessionTree, TreeInit } from '../server/model/reducer';
@@ -176,8 +177,28 @@ describe('restart', () => {
     const base = mkdtempSync(path.join(homedir(), 'fleet-live-restart-test-'));
     const sessionsDir = path.join(base, 'sessions');
     mkdirSync(sessionsDir);
+    let claudeProc: ChildProcess | undefined;
+    let claudePid = 0;
 
-    afterAll(() => rmSync(base, { recursive: true, force: true }));
+    beforeAll(async () => {
+      const proc = spawn(
+        process.execPath,
+        ['-e', 'console.log("ready"); setInterval(() => {}, 60_000);', '/claude'],
+        { stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      await new Promise<void>((resolve, reject) => {
+        proc.stdout!.once('data', () => resolve());
+        proc.once('error', reject);
+        proc.once('exit', (code) => reject(new Error(`helper exited ${code}`)));
+      });
+      claudeProc = proc;
+      claudePid = proc.pid!;
+    });
+
+    afterAll(() => {
+      claudeProc?.kill('SIGKILL');
+      rmSync(base, { recursive: true, force: true });
+    });
 
     /** Points liveHolder at the temp sessions dir for the duration of fn. */
     const withConfigDir = async (fn: () => Promise<void>): Promise<void> => {
@@ -193,9 +214,9 @@ describe('restart', () => {
 
     const writeHolder = (sessionId: string, entrypoint: string): void =>
       writeFileSync(
-        path.join(sessionsDir, `${process.pid}.json`),
+        path.join(sessionsDir, `${claudePid}.json`),
         JSON.stringify({
-          pid: process.pid, // alive, so the default probe reports it as a holder
+          pid: claudePid, // live claude-like process, so the default probe reports it as a holder
           sessionId,
           cwd: homeDir,
           kind: 'interactive',
@@ -216,7 +237,7 @@ describe('restart', () => {
 
         writeHolder(id, 'cli');
         await expect(sdk.restart(id, {})).rejects.toMatchObject({ status: 409 });
-        rmSync(path.join(sessionsDir, `${process.pid}.json`));
+        rmSync(path.join(sessionsDir, `${claudePid}.json`));
       });
     });
   });
