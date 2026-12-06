@@ -226,8 +226,10 @@ describe('SdkSessions lifecycle fixes', () => {
             (async function* (): AsyncGenerator<SDKMessage> {
               yield { type: 'system', subtype: 'init', model: 'fake' } as unknown as SDKMessage;
               await new Promise<void>(resolve => {
+                const signal = options?.abortController?.signal;
                 if (acpCalls > 1) resolve();
-                else options?.abortController?.signal.addEventListener('abort', () => setTimeout(resolve, 25), { once: true });
+                else if (signal?.aborted) setTimeout(resolve, 25);
+                else signal?.addEventListener('abort', () => setTimeout(resolve, 25), { once: true });
               });
               yield { type: 'result', subtype: 'success' } as unknown as SDKMessage;
             })();
@@ -255,7 +257,9 @@ describe('SdkSessions lifecycle fixes', () => {
           yield { type: 'system', subtype: 'init', session_id: `s-${n}`, model: 'm1' } as unknown as SDKMessage;
           if (n === 1) {
             await new Promise<void>(resolve => {
-              options?.abortController?.signal.addEventListener('abort', () => setTimeout(resolve, 25), { once: true });
+              const signal = options?.abortController?.signal;
+              if (signal?.aborted) setTimeout(resolve, 25);
+              else signal?.addEventListener('abort', () => setTimeout(resolve, 25), { once: true });
             });
           } else {
             yield { type: 'result', subtype: 'success' } as unknown as SDKMessage;
@@ -314,8 +318,8 @@ describe('SdkSessions lifecycle fixes', () => {
     it('on crash without stop(): denies pending permissions, clears queued messages, settles child nodes to error', async () => {
       const events: ServerEvent[] = [];
       const crashGate = deferred<void>();
-      let permResult: PermissionResult | undefined;
-      const permDone = deferred<PermissionResult>();
+      let permResult: PermissionResult | null | undefined;
+      const permDone = deferred<PermissionResult | null>();
 
       const sdk = new SdkSessions(e => events.push(e), () => doneQuery(), {
         acp: (): QueryFn => ({ options }) =>
@@ -403,7 +407,7 @@ describe('SdkSessions lifecycle fixes', () => {
     it('on normal exit without stop(): denies pending permissions, clears queued messages, settles child nodes', async () => {
       const events: ServerEvent[] = [];
       const exitGate = deferred<void>();
-      const permDone = deferred<PermissionResult>();
+      const permDone = deferred<PermissionResult | null>();
 
       const sdk = new SdkSessions(e => events.push(e), () => doneQuery(), {
         acp: (): QueryFn => ({ options }) =>

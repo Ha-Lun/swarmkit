@@ -677,13 +677,7 @@ export class SdkSessions {
   /** Consumes the SDK iterator and broadcasts tree events + throttled summaries. */
   private async consume(session: PageSession, generation: number): Promise<void> {
     session.consuming = true;
-    let errored = false;
     let crashed = false;
-    const prevOnTake = session.queue.onTake;
-    session.queue.onTake = m => {
-      errored = false;
-      prevOnTake?.(m);
-    };
     try {
       for await (const message of session.query as AsyncIterable<SDKMessage>) {
         if (generation !== session.generation) break; // Session restarted: this stream is obsolete.
@@ -748,9 +742,6 @@ export class SdkSessions {
           void this.commands(session.id).catch(() => {});
         }
         for (const event of applyMessage(session.tree, message)) this.emit(event);
-        if ((message as { type?: string }).type === 'result') {
-          errored = (message as { is_error?: unknown }).is_error === true;
-        }
         if (
           (message as { type?: string }).type === 'result' &&
           session.limitHit &&
@@ -801,7 +792,7 @@ export class SdkSessions {
         } else {
           session.forkInit?.resolve();
           if (this.sessions.has(session.id)) {
-            const rootErrored = crashed || errored || session.tree.nodes.get('root')?.status === 'error';
+            const rootErrored = crashed || session.tree.nodes.get('root')?.status === 'error';
             this.unqueue(session);
             this.denyAllPending(session);
             const childStatus: 'error' | 'stopped' = session.stopped
