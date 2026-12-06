@@ -23,7 +23,7 @@ interface Props {
   workersAt: number;
   now: number;
   onOpenAgent: (nodeId: string) => void;
-  onDecide: (p: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void;
+  onDecide: (p: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void | Promise<unknown>;
   /** The session's project is untrusted: plan approval offers manual mode only. */
   untrusted?: boolean;
   /** The session's folder, for the paste guard on answers. */
@@ -268,7 +268,7 @@ function HandoffCard({
   now: number;
   workersAt: number;
   onOpenAgent: (nodeId: string) => void;
-  onDecide: (p: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void;
+  onDecide: (p: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void | Promise<unknown>;
   untrusted?: boolean;
   cwd?: string;
 }) {

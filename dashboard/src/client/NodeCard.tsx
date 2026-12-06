@@ -15,7 +15,7 @@ interface Props {
   task?: WorkerTask;
   workersAt: number;
   onOpen: () => void;
-  onDecide: (permission: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void;
+  onDecide: (permission: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void | Promise<unknown>;
   untrusted?: boolean;
   /** The session's folder, for the paste guard on answers. */
   cwd?: string;

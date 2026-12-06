@@ -200,7 +200,7 @@ interface Props {
   now: number;
   openNodeId: string | null;
   onOpen: (nodeId: string) => void;
-  onDecide: (permission: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void;
+  onDecide: (permission: PermissionRequest, allow: boolean, message?: string, answers?: Record<string, string>, opts?: DecideOptions) => void | Promise<unknown>;
   /** The session's project is untrusted: plan approval offers manual mode only. */
   untrusted?: boolean;
   /** The session's folder, for the paste guard on answers. */
