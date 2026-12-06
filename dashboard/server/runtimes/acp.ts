@@ -755,14 +755,22 @@ export function createAcpQuery(acpOpts: AcpOptions): QueryFn {
           rest = lines.pop() ?? '';
           for (const line of lines) onLine(line);
         });
+        let dying = false;
         const onDead = (): void => {
-          if (dead) return;
+          if (dying) return;
+          dying = true;
           rest += decoder.end();
           if (rest.trim().length > 0) {
             const tail = rest;
             rest = '';
             onLine(tail);
           }
+          // The last lines may have resolved the prompt request; its .then runs as a
+          // microtask. Settle as dead only after that, or a clean turn reads as failed.
+          setImmediate(markDead);
+        };
+        const markDead = (): void => {
+          if (dead) return;
           dead = true;
           exited = true;
           if (killTimer) {
