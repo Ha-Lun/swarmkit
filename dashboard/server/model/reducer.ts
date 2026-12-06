@@ -24,6 +24,8 @@ export interface SessionTree {
   agentIds?: Map<string, string>;
   /** node id -> message.id already counted for cost/tokens (streamed lines share one). */
   costedMessages?: Map<string, Set<string>>;
+  /** Whether an assistant message already recorded usage on 'root' for the current turn. */
+  rootTurnCosted?: boolean;
   /** node id -> block keys already applied; prevents duplicate events/counts when a line is re-applied. */
   seenBlocks?: Map<string, Set<string>>;
   /** Node ids created before their real Agent tool_use was seen (parent_tool_use_id, forced node, meta.json). */
@@ -290,6 +292,7 @@ function applyAssistant(tree: SessionTree, m: Raw, opts?: ApplyOptions): ServerE
   const messageId = str(message.id);
   if (usage && messageId && !tree.costedMessages!.get(node.id)?.has(messageId)) {
     countCost(tree, node, messageId, usage, model);
+    if (node.id === 'root') tree.rootTurnCosted = true;
     dirty = true;
   }
 
@@ -331,7 +334,7 @@ function applyAssistant(tree: SessionTree, m: Raw, opts?: ApplyOptions): ServerE
       if (!toolUseId || !name) return;
       const input = asRaw(block.input);
       node.toolCounts[name] = (node.toolCounts[name] ?? 0) + 1;
-      tree.toolOwner.set(toolUseId, node.id);
+      putCapped(tree.toolOwner, toolUseId, node.id);
       putCapped(tree.toolNames!, toolUseId, name);
       recordWrittenPath(tree, name, input);
       const summary = toolSummary(name, input);
@@ -624,10 +627,32 @@ function applySystem(tree: SessionTree, m: Raw): ServerEvent[] {
 function applyResult(tree: SessionTree, m: Raw): ServerEvent[] {
   const root = tree.nodes.get('root')!;
   const out = new Out();
-  if (typeof m.total_cost_usd === 'number' && Number.isFinite(m.total_cost_usd) && root.costUsd !== m.total_cost_usd) {
-    root.costUsd = m.total_cost_usd;
+  const hasTotalCost = typeof m.total_cost_usd === 'number' && Number.isFinite(m.total_cost_usd);
+  if (hasTotalCost && root.costUsd !== m.total_cost_usd) {
+    root.costUsd = m.total_cost_usd as number;
     out.touch(root);
   }
+  const seen = seenSet(tree, root.id);
+  const key = `${str(m.uuid) ?? `result:${str(m.subtype) ?? ''}`}:result`;
+  const alreadySeen = Boolean(str(m.uuid) && seen.has(key));
+  const usage = asRaw(m.usage);
+  if (!tree.rootTurnCosted && usage && !alreadySeen) {
+    const tokens: TokenUsage = {
+      input: num(usage.input_tokens),
+      output: num(usage.output_tokens),
+      cacheRead: num(usage.cache_read_input_tokens),
+      cacheWrite: num(usage.cache_creation_input_tokens),
+    };
+    if (tokens.input > 0 || tokens.output > 0 || tokens.cacheRead > 0 || tokens.cacheWrite > 0) {
+      root.tokens.input += tokens.input;
+      root.tokens.output += tokens.output;
+      root.tokens.cacheRead += tokens.cacheRead;
+      root.tokens.cacheWrite += tokens.cacheWrite;
+      if (!hasTotalCost) root.costUsd += estimateCost(root.model, tokens);
+      out.touch(root);
+    }
+  }
+  tree.rootTurnCosted = false;
   const status: AgentNode['status'] = m.is_error === true ? 'error' : 'idle';
   if (root.status !== status) {
     root.status = status;
@@ -643,8 +668,6 @@ function applyResult(tree: SessionTree, m: Raw): ServerEvent[] {
     root.lastActivity = firstLine(result, 200);
     out.touch(root);
   }
-  const seen = seenSet(tree, root.id);
-  const key = `${str(m.uuid) ?? `result:${str(m.subtype) ?? ''}`}:result`;
   if (!seen.has(key)) {
     addCapped(seen, key);
     out.touch(root, {
@@ -791,10 +814,21 @@ function resumeWorkerNode(
       candidate.worker?.slug === resume.slug,
   );
   if (!node) return undefined;
-  const changed = node.status !== 'running' || node.endedAt !== undefined;
+  const resumedAt = ts || Date.now();
+  const changed =
+    node.status !== 'running' ||
+    node.endedAt !== undefined ||
+    node.startedAt !== resumedAt ||
+    node.worker?.ok !== undefined ||
+    node.worker?.stoppedBy !== undefined;
   node.status = 'running';
   node.endedAt = undefined;
-  tree.toolOwner.set(toolUseId, node.id);
+  node.startedAt = resumedAt;
+  if (node.worker) {
+    delete node.worker.ok;
+    delete node.worker.stoppedBy;
+  }
+  putCapped(tree.toolOwner, toolUseId, node.id);
   const event: ActivityEvent = {
     id: `${toolUseId}:resume`,
     ts,

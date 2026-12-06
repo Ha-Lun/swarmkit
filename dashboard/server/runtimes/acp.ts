@@ -6,6 +6,7 @@
 // dashboard via session/request_permission.
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import type { Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { QueryFn } from '../sdk/sessions.ts';
 import type { SlashCommandInfo } from '../../src/shared/types.ts';
@@ -673,6 +674,7 @@ export function createAcpQuery(acpOpts: AcpOptions): QueryFn {
       turnOutcome = null;
       chunk = null;
       lastText = '';
+      tools.clear();
       const want = acpOpts.currentModel?.() ?? acpOpts.model;
       if (want && want !== modelName && !exited) {
         try {
@@ -721,7 +723,7 @@ export function createAcpQuery(acpOpts: AcpOptions): QueryFn {
         },
         num_turns: n,
         result: lastText,
-        is_error: false,
+        is_error: stopReason === 'cancelled',
       } as unknown as SDKMessage;
     };
 
@@ -745,20 +747,30 @@ export function createAcpQuery(acpOpts: AcpOptions): QueryFn {
         if (cmd.length === 0) throw new Error('no command to spawn');
         child = spawn(cmd[0] as string, cmd.slice(1), { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
         child.stderr?.resume();
+        const decoder = new StringDecoder('utf8');
         let rest = '';
         child.stdout?.on('data', (data: Buffer) => {
-          rest += data.toString('utf8');
+          rest += decoder.write(data);
           const lines = rest.split('\n');
           rest = lines.pop() ?? '';
           for (const line of lines) onLine(line);
         });
+        let dying = false;
         const onDead = (): void => {
-          if (dead) return;
+          if (dying) return;
+          dying = true;
+          rest += decoder.end();
           if (rest.trim().length > 0) {
             const tail = rest;
             rest = '';
             onLine(tail);
           }
+          // The last lines may have resolved the prompt request; its .then runs as a
+          // microtask. Settle as dead only after that, or a clean turn reads as failed.
+          setImmediate(markDead);
+        };
+        const markDead = (): void => {
+          if (dead) return;
           dead = true;
           exited = true;
           if (killTimer) {
@@ -772,7 +784,7 @@ export function createAcpQuery(acpOpts: AcpOptions): QueryFn {
           signalOut();
         };
         child.on('error', onDead);
-        child.on('exit', onDead);
+        child.on('close', onDead);
 
         await sendRequest('initialize', {
           protocolVersion: 1,
