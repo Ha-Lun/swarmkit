@@ -8,7 +8,7 @@ import { PauseIcon, SendIcon, StopIcon } from './icons';
 import { AttachButton, AttachDropzone, AttachmentTray } from './AttachmentTray';
 import { appendTranscript, MicButton, useDictation } from './Dictation';
 import { useEnterToSend } from './enterToSend';
-import { loadDraft, saveDraft } from './drafts.ts';
+import { loadDraft, saveDraft } from './drafts';
 import { modelLabel } from './format';
 import { SecretsButton, useSecretGuard } from './Secrets';
 import { useSlashMenu } from './SlashMenu';
@@ -162,6 +162,15 @@ interface Props {
   loadCommands: () => Promise<SlashCommandInfo[]>;
 }
 
+/** window.localStorage, or null where reading it throws (blocked storage). */
+function draftStore(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
 export function Composer({ session, git, onSend, onInterrupt, onStop, loadCommands }: Props) {
   const queues = session.runtime === 'opencode' || session.runtime === 'agy';
   const [confirming, setConfirming] = useState(false);
@@ -178,60 +187,27 @@ export function Composer({ session, git, onSend, onInterrupt, onStop, loadComman
       stopRef.current?.focus();
     }
   }, [confirming]);
+  // One draft per session. App keys Composer by session id, so a switch remounts it.
   const [text, setText] = useState(() => {
-    try {
-      return typeof localStorage !== 'undefined' ? loadDraft(localStorage, session.id) : '';
-    } catch {
-      return '';
-    }
+    const store = draftStore();
+    return store ? loadDraft(store, session.id) : '';
   });
-  // Keep one draft per session: reload on switch, debounce writes, flush on unmount.
-  const sessionId = session.id;
-  const draftRef = useRef({ id: sessionId, text });
-  draftRef.current = { id: sessionId, text };
+  const draftRef = useRef(text);
+  draftRef.current = text;
   useEffect(() => {
-    try {
-      setText(typeof localStorage !== 'undefined' ? loadDraft(localStorage, sessionId) : '');
-    } catch {
-      setText('');
-    }
-  }, [sessionId]);
-  useEffect(() => {
-    let timer: number | undefined;
-    try {
-      if (typeof localStorage !== 'undefined') {
-        const sid = sessionId;
-        const val = text;
-        timer = window.setTimeout(() => {
-          try {
-            saveDraft(localStorage, sid, val);
-          } catch {
-            // Best-effort only.
-          }
-        }, 300);
-      }
-    } catch {
-      // localStorage itself unreadable: skip persistence.
-    }
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-      // Flush the pending value so a quick session switch never loses it.
-      try {
-        if (typeof localStorage !== 'undefined') saveDraft(localStorage, sessionId, text);
-      } catch {
-        // Best-effort only.
-      }
-    };
-  }, [text, sessionId]);
+    const timer = window.setTimeout(() => {
+      const store = draftStore();
+      if (store) saveDraft(store, session.id, text);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [text, session.id]);
   useEffect(
     () => () => {
-      try {
-        if (typeof localStorage !== 'undefined') saveDraft(localStorage, draftRef.current.id, draftRef.current.text);
-      } catch {
-        // Best-effort only.
-      }
+      // Flush on unmount so a quick switch inside the debounce window keeps the text.
+      const store = draftStore();
+      if (store) saveDraft(store, session.id, draftRef.current);
     },
-    [],
+    [session.id],
   );
   const ref = useRef<HTMLTextAreaElement>(null);
   const attachments = useAttachments();
@@ -273,11 +249,8 @@ export function Composer({ session, git, onSend, onInterrupt, onStop, loadComman
     void run(() => onSend(t, images, files), () => {
       secretGuard.reset();
       setText('');
-      try {
-        if (typeof localStorage !== 'undefined') saveDraft(localStorage, session.id, '');
-      } catch {
-        // Best-effort only.
-      }
+      const store = draftStore();
+      if (store) saveDraft(store, session.id, '');
       attachments.clear();
     });
   };
