@@ -49,6 +49,23 @@ export function anchorScrollTop(prevScrollTop: number, prevTop: number, nextTop:
   return prevScrollTop + (nextTop - prevTop);
 }
 
+/** Distance from the bottom edge, in px, within which the transcript counts as pinned. */
+export const NEAR_BOTTOM_PX = 80;
+
+/** True when the scroller is within the pin threshold of its bottom edge. */
+export function isNearBottom(scrollHeight: number, scrollTop: number, clientHeight: number): boolean {
+  return scrollHeight - scrollTop - clientHeight < NEAR_BOTTOM_PX;
+}
+
+/**
+ * Whether a layout change (the viewport shrank under a banner or taller composer,
+ * or the content grew) needs a re-pin: only while pinned, and only if the bottom
+ * actually slipped out of view. A reader who scrolled up is never moved.
+ */
+export function shouldRepin(pinned: boolean, scrollHeight: number, scrollTop: number, clientHeight: number): boolean {
+  return pinned && scrollHeight - scrollTop - clientHeight > 0;
+}
+
 /**
  * Next focus index inside a Tab trap. `active` is the focused position, or -1
  * when focus is outside the trap; `count` is the number of focusable elements.

@@ -1,7 +1,7 @@
 // Tests for transcript windowing, the stick-to-bottom key, and the lightbox Tab trap.
 import { describe, expect, it } from 'vitest';
 import type { ChatItem } from '../src/client/chat.ts';
-import { WINDOW_PAGE, anchorScrollTop, scrollKey, trapIndex, windowItems } from '../src/client/transcriptWindow.ts';
+import { WINDOW_PAGE, anchorScrollTop, isNearBottom, scrollKey, shouldRepin, trapIndex, windowItems } from '../src/client/transcriptWindow.ts';
 
 function assistant(id: string, text: string): ChatItem {
   return { type: 'assistant', id, ts: 1, text };
@@ -104,5 +104,29 @@ describe('trapIndex', () => {
   it('enters from outside at the right end', () => {
     expect(trapIndex(-1, 3, false)).toBe(0);
     expect(trapIndex(-1, 3, true)).toBe(2);
+  });
+});
+
+describe('isNearBottom', () => {
+  it('is true at the bottom and just inside the threshold', () => {
+    expect(isNearBottom(1000, 500, 500)).toBe(true);
+    expect(isNearBottom(1000, 421, 500)).toBe(true);
+  });
+  it('is false at or beyond the threshold', () => {
+    expect(isNearBottom(1000, 420, 500)).toBe(false);
+    expect(isNearBottom(1000, 0, 500)).toBe(false);
+  });
+});
+
+describe('shouldRepin', () => {
+  it('re-pins a pinned reader whose bottom slipped out of view', () => {
+    // viewport shrank 528 -> 433 with scrollTop unchanged
+    expect(shouldRepin(true, 1000, 472, 433)).toBe(true);
+  });
+  it('does nothing when already at the bottom', () => {
+    expect(shouldRepin(true, 1000, 567, 433)).toBe(false);
+  });
+  it('never moves a reader who scrolled up', () => {
+    expect(shouldRepin(false, 1000, 100, 433)).toBe(false);
   });
 });

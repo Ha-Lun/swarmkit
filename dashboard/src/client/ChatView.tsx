@@ -12,7 +12,7 @@ import { DownloadIcon, FileIcon, PaperclipIcon } from './icons';
 import { matchWritten, turnArtifacts } from './artifacts';
 import { PermissionPanel } from './Permission';
 import { toolSummary } from './toolSummary';
-import { WINDOW_PAGE, anchorScrollTop, scrollKey, trapIndex, windowItems } from './transcriptWindow';
+import { WINDOW_PAGE, anchorScrollTop, isNearBottom, scrollKey, shouldRepin, trapIndex, windowItems } from './transcriptWindow';
 import { ContinuedFrom, LimitNotice } from './Fallback';
 
 interface Props {
@@ -416,6 +416,23 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
     }
   }, [lastKey, shown]);
 
+  // The viewport shrinks when a banner or the taller "Continue" composer appears
+  // at finish, and the content grows without an item change (late images, code
+  // blocks). Neither fires a scroll event, so re-pin here while the reader is
+  // at the bottom; a reader who scrolled up has stickRef false and is left alone.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const repin = () => {
+      if (!shouldRepin(stickRef.current, el.scrollHeight, el.scrollTop, el.clientHeight)) return;
+      el.scrollTop = el.scrollHeight;
+    };
+    const ro = new ResizeObserver(repin);
+    ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    return () => ro.disconnect();
+  }, []);
+
   const showEarlier = () => {
     const el = scrollRef.current;
     if (el) {
@@ -432,7 +449,7 @@ export function ChatView({ node, nodes, permissions, workers, workersAt, now, on
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    const nearBottom = isNearBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
     stickRef.current = nearBottom;
     if (nearBottom) setShowPill(false);
   };
