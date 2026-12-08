@@ -367,38 +367,47 @@ function collapseWs(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-function projectSuffix(project?: string): string {
-  const clean = project ? collapseWs(project) : '';
-  return clean ? ` · ${clean}` : '';
+/** Room for the detail line, so the session context after it survives MAX_TEXT. */
+const DETAIL_MAX = 80;
+
+function capDetail(text: string): string {
+  return text.length <= DETAIL_MAX ? text : `${text.slice(0, DETAIL_MAX - 1)}…`;
 }
 
-function toolSummary(input: Record<string, unknown>): string | undefined {
+// Every helper below gets `clean` (redact, then collapse whitespace) or `redact`
+// and applies it to the raw value first: redaction matches whole secret values,
+// so a secret that was sliced, split or reflowed beforehand would slip through.
+type Clean = (text: string) => string;
+
+function projectSuffix(project: string | undefined, clean: Clean): string {
+  const text = project ? clean(project) : '';
+  return text ? ` · ${text}` : '';
+}
+
+function toolSummary(input: Record<string, unknown>, clean: Clean): string | undefined {
   // First identifying field that is a string, in a fixed order.
   for (const key of ['command', 'file_path', 'path', 'url', 'pattern', 'description'] as const) {
     const value = input[key];
-    if (typeof value === 'string' && collapseWs(value)) return collapseWs(value);
+    const text = typeof value === 'string' ? clean(value) : '';
+    if (text) return text;
   }
   return undefined;
 }
 
-function questionText(input: Record<string, unknown>): string | undefined {
+function questionText(input: Record<string, unknown>, clean: Clean): string | undefined {
   const questions = input.questions;
   if (!Array.isArray(questions)) return undefined;
   const first = questions[0] as { question?: unknown } | undefined;
-  if (first && typeof first.question === 'string' && collapseWs(first.question)) {
-    return collapseWs(first.question);
-  }
-  return undefined;
+  const text = first && typeof first.question === 'string' ? clean(first.question) : '';
+  return text || undefined;
 }
 
-function planHeadline(input: Record<string, unknown>): string | undefined {
+function planHeadline(input: Record<string, unknown>, redact: (text: string) => string): string | undefined {
   if (typeof input.plan !== 'string') return undefined;
-  for (const line of input.plan.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
+  for (const line of redact(input.plan).split('\n')) {
     // Strip markdown heading markers and surrounding spaces.
-    const stripped = trimmed.replace(/^[#\s]+/, '').trim();
-    if (stripped) return collapseWs(stripped);
+    const stripped = collapseWs(line.replace(/^[#\s]+/, ''));
+    if (stripped) return stripped;
   }
   return undefined;
 }
@@ -417,6 +426,13 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
   const now = deps.now ?? Date.now;
   const warmupMs = deps.warmupMs ?? DEFAULT_WARMUP_MS;
   const redact = deps.redact ?? ((text: string) => text);
+  const clean: Clean = text => collapseWs(redact(text));
+
+  /** Title, then the capped detail line over the session context. The parts arrive
+   *  already cleaned; the final redact pass is a backstop for any future caller. */
+  function lockScreen(title: string, line: string, context: string, tag: string, url: string): PushPayload {
+    return makePayload(redact(title), redact(`${capDetail(line)}\n${context}`), tag, url);
+  }
   const lastStatus = new Map<string, Status>();
   const workerStates = new Map<string, WorkerTask['state']>();
   const openWaits = new Set<string>();
@@ -480,14 +496,13 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
 
     const tag = session.id;
     const url = `/?session=${encodeURIComponent(session.id)}`;
-    const context = collapseWs(formatSessionLabel(session) ?? session.id);
+    const context = clean(formatSessionLabel(session) ?? session.id);
 
     if (next === 'waiting') {
       if (!openWaits.has(session.id)) {
         openWaits.add(session.id);
-        const title = `Needs you${projectSuffix(session.project)}`;
-        const body = `Waiting for your input\n${context}`;
-        notify('waiting', makePayload(redact(title), redact(body), tag, url));
+        const title = `Needs you${projectSuffix(session.project, clean)}`;
+        notify('waiting', lockScreen(title, 'Waiting for your input', context, tag, url));
       }
       return;
     }
@@ -501,19 +516,16 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
       lastFinished.set(session.id, now());
       capMap(lastFinished);
       const rawText = deps.sessionText?.(session.id)?.lastText;
-      const collapsed = rawText ? collapseWs(rawText) : '';
-      // First ~140 chars of the final assistant text; the payload cap still applies.
-      const line = collapsed ? collapseWs(collapsed.slice(0, 140)) || 'Done' : 'Done';
-      const title = `Finished${projectSuffix(session.project)}`;
-      notify('finished', makePayload(redact(title), redact(`${line}\n${context}`), tag, url));
+      const line = (rawText && clean(rawText)) || 'Done';
+      const title = `Finished${projectSuffix(session.project, clean)}`;
+      notify('finished', lockScreen(title, line, context, tag, url));
     } else if (next === 'error') {
       // A plan-limit error carries its own notice (notifyLimit): skip the generic one.
       if (session.limitReached) return;
       const rawError = deps.sessionText?.(session.id)?.error;
-      const collapsed = rawError ? collapseWs(rawError) : '';
-      const line = collapsed || 'The session stopped with an error';
-      const title = `Error${projectSuffix(session.project)}`;
-      notify('error', makePayload(redact(title), redact(`${line}\n${context}`), tag, url));
+      const line = (rawError && clean(rawError)) || 'The session stopped with an error';
+      const title = `Error${projectSuffix(session.project, clean)}`;
+      notify('error', lockScreen(title, line, context, tag, url));
     }
   }
 
@@ -523,27 +535,27 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
     openWaits.add(req.sessionId);
 
     const info = deps.sessionInfo?.(req.sessionId);
-    const who = collapseWs(formatSessionLabel(info) ?? 'a session');
+    const who = clean(formatSessionLabel(info) ?? 'a session');
     const url = `/?session=${encodeURIComponent(req.sessionId)}`;
     let title: string;
     let line: string;
     if (req.kind === 'question') {
-      title = `Question${projectSuffix(info?.project)}`;
-      line = questionText(req.input) ?? 'Claude is asking you something';
+      title = `Question${projectSuffix(info?.project, clean)}`;
+      line = questionText(req.input, clean) ?? 'Claude is asking you something';
     } else if (req.kind === 'plan') {
-      title = `Plan ready${projectSuffix(info?.project)}`;
-      line = planHeadline(req.input) ?? 'Plan ready for approval';
+      title = `Plan ready${projectSuffix(info?.project, clean)}`;
+      line = planHeadline(req.input, redact) ?? 'Plan ready for approval';
     } else {
-      title = `Needs approval${projectSuffix(info?.project)}`;
-      const titled = typeof req.title === 'string' ? collapseWs(req.title) : '';
+      title = `Needs approval${projectSuffix(info?.project, clean)}`;
+      const titled = typeof req.title === 'string' ? clean(req.title) : '';
       if (titled) {
         line = titled;
       } else {
-        const summary = toolSummary(req.input);
+        const summary = toolSummary(req.input, clean);
         line = summary ? `${req.tool}: ${summary}` : req.tool;
       }
     }
-    notify('waiting', makePayload(redact(title), redact(`${line}\n${who}`), req.sessionId, url));
+    notify('waiting', lockScreen(title, line, who, req.sessionId, url));
   }
 
   function handleWorkersUpdate(workers: WorkerTask[]): void {

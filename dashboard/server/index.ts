@@ -538,37 +538,21 @@ async function main(): Promise<void> {
   };
   // Sync in-memory detail only (never a blocking read): a terminal/watched
   // session without a live SDK tree simply has no text, and the fallback applies.
+  // Only the current turn's final result counts: an older failed tool call or
+  // mid-turn prose is not the session's error. Redacted here, before push.ts
+  // slices or reflows the text (a cut secret no longer matches).
   sessionTextLookup = id => {
-    const detail = sdk.get(id);
-    if (!detail) return undefined;
-    const root = detail.nodes.find(n => n.id === 'root');
+    const root = sdk.get(id)?.nodes.find(n => n.id === 'root');
     if (!root) return undefined;
-    let lastText: string | undefined;
-    if (typeof root.result === 'string' && root.result.trim()) {
-      lastText = root.result;
-    } else {
-      for (let i = root.events.length - 1; i >= 0; i--) {
-        const e = root.events[i]!;
-        if ((e.kind === 'text' || (e.kind === 'result' && !e.isError)) && (e.detail || e.summary)) {
-          lastText = e.detail || e.summary;
-          break;
-        }
-      }
-    }
-    let error: string | undefined;
+    let result: (typeof root.events)[number] | undefined;
     for (let i = root.events.length - 1; i >= 0; i--) {
       const e = root.events[i]!;
-      if (e.isError && (e.detail || e.summary)) {
-        error = e.detail || e.summary;
-        break;
-      }
+      if (e.kind === 'user') break;
+      if (e.kind === 'result') { result = e; break; }
     }
-    if (!error && root.status === 'error') {
-      if (typeof root.result === 'string' && root.result.trim()) error = root.result;
-      else if (root.lastActivity) error = root.lastActivity;
-    }
-    if (!lastText && !error) return {};
-    return { ...(lastText ? { lastText } : {}), ...(error ? { error } : {}) };
+    if (result?.isError) return { error: result.detail ? redactAll(result.detail) : undefined };
+    const text = result?.detail || (typeof root.result === 'string' ? root.result : undefined);
+    return { lastText: text?.trim() ? redactAll(text) : undefined };
   };
   const mergedSessions = (): SessionSummary[] =>
     [...sdk.list(), ...watcher.list()].sort((a, b) => b.updatedAt - a.updatedAt);

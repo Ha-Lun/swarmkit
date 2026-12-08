@@ -1069,6 +1069,72 @@ describe('push notification content', () => {
     expect(payload).toContain('[secret:TOKEN]');
   });
 
+  // Redaction matches whole secret values, so it must run before any slicing or
+  // whitespace collapsing: a cut or reflowed secret no longer matches.
+  it('redacts a long secret in the final reply before truncating it', async () => {
+    const secret = `sk-proj-${'x'.repeat(150)}`;
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      sessionText: () => ({ lastText: `The key is ${secret} and it works` }),
+      now: () => 10_000,
+      warmupMs: 0,
+      redact: (text) => text.split(secret).join('[secret:KEY]'),
+    });
+    notifier.baseline([makeSession({ id: 's1', status: 'running', project: 'myproj', title: 'Refactor' })], []);
+    notifier.observe({ type: 'session.upsert', session: makeSession({ id: 's1', status: 'idle', project: 'myproj', title: 'Refactor' }) });
+    await flush();
+    const payload = JSON.stringify(rec.calls[0]?.payload);
+    expect(payload).not.toContain('xxxxxxxxxx');
+    expect(rec.calls[0]?.payload.body).toBe('The key is [secret:KEY] and it works\nmyproj: Refactor');
+  });
+
+  it('redacts a multi-line secret in a plan before taking its first line', async () => {
+    const secret = '-----BEGIN KEY-----\nabc123def456\n-----END KEY-----';
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      sessionInfo: () => ({ project: 'myproj', title: 'Refactor' }),
+      now: () => 10_000,
+      warmupMs: 0,
+      redact: (text) => text.split(secret).join('[secret:PEM]'),
+    });
+    notifier.observe({
+      type: 'permission.request',
+      request: makePermission({ id: 'p1', sessionId: 's1', kind: 'plan', tool: 'ExitPlanMode', input: { plan: `${secret}\n\n# Rotate keys` } }),
+    });
+    await flush();
+    const payload = JSON.stringify(rec.calls[0]?.payload);
+    expect(payload).not.toContain('BEGIN KEY');
+    expect(rec.calls[0]?.payload.body).toBe('[secret:PEM]\nmyproj: Refactor');
+  });
+
+  it('caps the detail line so the session context still fits', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      sessionText: () => ({ lastText: 'word '.repeat(60) }),
+      now: () => 10_000,
+      warmupMs: 0,
+    });
+    notifier.baseline([makeSession({ id: 's1', status: 'running', project: 'myproj', title: 'Refactor' })], []);
+    notifier.observe({ type: 'session.upsert', session: makeSession({ id: 's1', status: 'idle', project: 'myproj', title: 'Refactor' }) });
+    await flush();
+    const [line, context] = (rec.calls[0]?.payload.body ?? '').split('\n');
+    expect(line!.length).toBeLessThanOrEqual(80);
+    expect(line!.endsWith('…')).toBe(true);
+    expect(context).toBe('myproj: Refactor');
+  });
+
   it('collapses whitespace in body lines', async () => {
     const store = makeFakeStore([makeSub('https://push.example/1')]);
     const rec = makeRecorder();
