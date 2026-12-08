@@ -833,6 +833,16 @@ describe('SdkSessions', () => {
         writeFileSync(settings, '{not json');
         expect(await modeFor(trusted)).toBe('auto');
         expect(await modeFor(untrusted)).toBe('default');
+        // Like the CLI, a subfolder inherits its parent's trust...
+        const nested = path.join(trusted, 'sub', 'deeper');
+        mkdirSync(nested, { recursive: true });
+        writeFileSync(settings, '{}');
+        expect(await modeFor(nested)).toBe('auto');
+        // ...but the walk stops at a git root: a repo inside a trusted folder needs its own trust.
+        const repoSrc = path.join(trusted, 'repo', 'src');
+        mkdirSync(repoSrc, { recursive: true });
+        mkdirSync(path.join(trusted, 'repo', '.git'));
+        expect(await modeFor(repoSrc)).toBe('default');
       } finally {
         process.env.HOME = oldHome;
         if (oldConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;

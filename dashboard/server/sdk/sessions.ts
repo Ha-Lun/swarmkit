@@ -246,9 +246,18 @@ const firstPromptLine = (prompt: string): string => {
 const isOpusModel = (model: string | undefined): boolean =>
   model === 'opus' || (model?.startsWith('claude-opus') ?? false);
 
-/** ~/.claude.json marks trusted projects: only then are project/local settings read (untrusted files are attacker-controlled). */
+/** The nearest folder at or above dir that holds .git, or null outside a repo. */
+function gitRoot(dir: string): string | null {
+  for (let d = dir; ; d = path.dirname(d)) {
+    if (existsSync(path.join(d, '.git'))) return d;
+    if (path.dirname(d) === d) return null;
+  }
+}
+
+/** ~/.claude.json marks trusted projects: only then are project/local settings read (untrusted files are attacker-controlled).
+ *  Like the CLI, a folder inherits trust from its parents, walking up to its git root (or to / outside a repo). */
 function isProjectTrusted(cwd: string): boolean {
-  const candidates = [cwd];
+  const candidates = [path.resolve(cwd)];
   try {
     candidates.push(realpathSync(cwd));
   } catch {
@@ -260,7 +269,14 @@ function isProjectTrusted(cwd: string): boolean {
     const projects = config.projects;
     if (!projects || typeof projects !== 'object' || Array.isArray(projects)) return false;
     const byDir = projects as Record<string, { hasTrustDialogAccepted?: unknown }>;
-    return candidates.some(dir => byDir[dir]?.hasTrustDialogAccepted === true);
+    const trustedFrom = (dir: string): boolean => {
+      const stop = gitRoot(dir);
+      for (let d = dir; ; d = path.dirname(d)) {
+        if (byDir[d]?.hasTrustDialogAccepted === true) return true;
+        if (d === stop || path.dirname(d) === d) return false;
+      }
+    };
+    return candidates.some(trustedFrom);
   } catch {
     return false;
   }
