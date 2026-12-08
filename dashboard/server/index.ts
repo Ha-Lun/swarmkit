@@ -253,11 +253,14 @@ async function main(): Promise<void> {
   // Web Push: every broadcast event also goes to the notifier (server/push.ts); it sends in the background.
   const pushStore = createPushStore();
   let sessionLookup: (id: string) => SessionSummary | undefined = () => undefined;
+  let sessionTextLookup: (id: string) => { lastText?: string; error?: string } | undefined = () => undefined;
   const notifier = createPushNotifier({
     store: pushStore,
     send: sendPush,
     subject: process.env.PUSH_SUBJECT?.trim() || 'mailto:swarmkit@example.com',
     sessionInfo: id => sessionLookup(id),
+    sessionText: id => sessionTextLookup(id),
+    redact: text => redactAll(text),
   });
 
   function broadcast(rawEvent: ServerEvent): void {
@@ -532,6 +535,40 @@ async function main(): Promise<void> {
   sessionLookup = id => {
     const found = mergedSessions().find(s => s.id === id);
     return found && redactAll(found);
+  };
+  // Sync in-memory detail only (never a blocking read): a terminal/watched
+  // session without a live SDK tree simply has no text, and the fallback applies.
+  sessionTextLookup = id => {
+    const detail = sdk.get(id);
+    if (!detail) return undefined;
+    const root = detail.nodes.find(n => n.id === 'root');
+    if (!root) return undefined;
+    let lastText: string | undefined;
+    if (typeof root.result === 'string' && root.result.trim()) {
+      lastText = root.result;
+    } else {
+      for (let i = root.events.length - 1; i >= 0; i--) {
+        const e = root.events[i]!;
+        if ((e.kind === 'text' || (e.kind === 'result' && !e.isError)) && (e.detail || e.summary)) {
+          lastText = e.detail || e.summary;
+          break;
+        }
+      }
+    }
+    let error: string | undefined;
+    for (let i = root.events.length - 1; i >= 0; i--) {
+      const e = root.events[i]!;
+      if (e.isError && (e.detail || e.summary)) {
+        error = e.detail || e.summary;
+        break;
+      }
+    }
+    if (!error && root.status === 'error') {
+      if (typeof root.result === 'string' && root.result.trim()) error = root.result;
+      else if (root.lastActivity) error = root.lastActivity;
+    }
+    if (!lastText && !error) return {};
+    return { ...(lastText ? { lastText } : {}), ...(error ? { error } : {}) };
   };
   const mergedSessions = (): SessionSummary[] =>
     [...sdk.list(), ...watcher.list()].sort((a, b) => b.updatedAt - a.updatedAt);
