@@ -336,7 +336,7 @@ describe('WorkerRegistry', () => {
       expect(pidAlive(0)).toBe(false);
       expect(pidAlive(-1)).toBe(false);
       expect(pidAlive(Number.NaN)).toBe(false);
-      expect(pidAlive(4100000)).toBe(false); // an unused high pid (ESRCH)
+      expect(pidAlive(2_147_483_647)).toBe(false); // above Linux's PID_MAX_LIMIT (2^22), so never a live pid (ESRCH)
     });
 
     it('requires the cmdline match when one is given (recycled pids count as dead)', () => {
