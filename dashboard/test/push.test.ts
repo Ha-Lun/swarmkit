@@ -353,7 +353,7 @@ describe('createPushNotifier', () => {
     notifier.observe({ type: 'session.upsert', session: makeSession({ id: 's4', status: 'done' }) });
     await flush();
     expect(rec.calls).toHaveLength(1);
-    expect(rec.calls[0]?.payload.title).toBe('Finished');
+    expect(rec.calls[0]?.payload.title).toBe('Finished · proj');
   });
 
   it('suppresses notifications during warm-up while still updating state', async () => {
@@ -379,7 +379,7 @@ describe('createPushNotifier', () => {
     notifier.observe({ type: 'session.upsert', session: makeSession({ id: 's1', status: 'done' }) });
     await flush();
     expect(rec.calls).toHaveLength(1);
-    expect(rec.calls[0]?.payload.title).toBe('Finished');
+    expect(rec.calls[0]?.payload.title).toBe('Finished · proj');
   });
 
   it('notifies finished on running->idle and waiting->done, and error on ->error', async () => {
@@ -424,8 +424,8 @@ describe('createPushNotifier', () => {
 
     expect(rec.calls).toHaveLength(3);
     expect(rec.calls[0]?.payload).toEqual({
-      title: 'Finished',
-      body: 'app: Task A',
+      title: 'Finished · app',
+      body: 'Done\napp: Task A',
       tag: 's/1',
       url: '/?session=s%2F1',
     });
@@ -435,14 +435,14 @@ describe('createPushNotifier', () => {
       ttl: 3600,
     });
     expect(rec.calls[1]?.payload).toEqual({
-      title: 'Finished',
-      body: 'api: Task B',
+      title: 'Finished · api',
+      body: 'Done\napi: Task B',
       tag: 's2',
       url: '/?session=s2',
     });
     expect(rec.calls[2]?.payload).toEqual({
-      title: 'Error',
-      body: 'web: Task C',
+      title: 'Error · web',
+      body: 'The session stopped with an error\nweb: Task C',
       tag: 's3',
       url: '/?session=s3',
     });
@@ -474,8 +474,8 @@ describe('createPushNotifier', () => {
     await flush();
     expect(rec.calls).toHaveLength(1);
     expect(rec.calls[0]?.payload).toEqual({
-      title: 'Needs you',
-      body: 'myproj: Refactor',
+      title: 'Needs you · myproj',
+      body: 'Waiting for your input\nmyproj: Refactor',
       tag: 's1',
       url: '/?session=s1',
     });
@@ -489,8 +489,8 @@ describe('createPushNotifier', () => {
     await flush();
     expect(rec.calls).toHaveLength(2);
     expect(rec.calls[1]?.payload).toEqual({
-      title: 'Needs you: plan approval',
-      body: 'myproj: Refactor',
+      title: 'Plan ready · myproj',
+      body: 'Plan ready for approval\nmyproj: Refactor',
       tag: 's1',
       url: '/?session=s1',
     });
@@ -503,8 +503,8 @@ describe('createPushNotifier', () => {
     await flush();
     expect(rec.calls).toHaveLength(3);
     expect(rec.calls[2]?.payload).toEqual({
-      title: 'Needs you: question',
-      body: 'a session',
+      title: 'Question',
+      body: 'Claude is asking you something\na session',
       tag: 's-unknown',
       url: '/?session=s-unknown',
     });
@@ -520,7 +520,7 @@ describe('createPushNotifier', () => {
     });
     await flush();
     expect(rec.calls).toHaveLength(4);
-    expect(rec.calls[3]?.payload.title).toBe('Needs you');
+    expect(rec.calls[3]?.payload.title).toBe('Needs approval · myproj');
   });
 
   it('respects per-subscription event toggles and removes gone subscriptions', async () => {
@@ -759,7 +759,7 @@ describe('createPushNotifier', () => {
     clock += 20_000;
     notifier.observe({ type: 'session.upsert', session: makeSession({ id: 'a', status: 'done', updatedAt: clock }) });
     await flush();
-    expect(rec.calls.map(c => c.payload.title)).toEqual(['Finished']);
+    expect(rec.calls.map(c => c.payload.title)).toEqual(['Finished · proj']);
 
     // 40 worker notifications for a muted kind must not use up the rate limit.
     for (let i = 0; i < 40; i++) {
@@ -768,7 +768,7 @@ describe('createPushNotifier', () => {
     notifier.observe({ type: 'session.upsert', session: makeSession({ id: 'b', status: 'running', updatedAt: clock }) });
     notifier.observe({ type: 'session.upsert', session: makeSession({ id: 'b', status: 'error', updatedAt: clock }) });
     await flush();
-    expect(rec.calls.map(c => c.payload.title)).toEqual(['Finished', 'Error']);
+    expect(rec.calls.map(c => c.payload.title)).toEqual(['Finished · proj', 'Error · proj']);
   });
 
   it('workers: unfinished then ok notifies ok once; a resume ending between scans notifies again', async () => {
@@ -855,5 +855,234 @@ describe('createPushNotifier', () => {
     notifier.notifyLimit({ oldId: 'old', title: 'Fix bug', resetsAt: null, fallback: { sessionId: 'new', runtime: 'opencode' } });
     await flush();
     expect(rec.calls).toHaveLength(0);
+  });
+});
+
+describe('push notification content', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('tool permission uses req.title when present', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      sessionInfo: () => ({ project: 'myproj', title: 'Refactor' }),
+      now: () => 10_000,
+      warmupMs: 0,
+    });
+    notifier.observe({
+      type: 'permission.request',
+      request: makePermission({ id: 'p1', sessionId: 's1', kind: 'tool', tool: 'Bash', title: 'Claude wants to run npm test', input: { command: 'npm test' } }),
+    });
+    await flush();
+    expect(rec.calls).toHaveLength(1);
+    expect(rec.calls[0]?.payload.title).toBe('Needs approval · myproj');
+    expect(rec.calls[0]?.payload.body).toBe('Claude wants to run npm test\nmyproj: Refactor');
+  });
+
+  it('tool permission falls back to tool and input summary', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      sessionInfo: () => ({ project: 'myproj', title: 'Refactor' }),
+      now: () => 10_000,
+      warmupMs: 0,
+    });
+    notifier.observe({
+      type: 'permission.request',
+      request: makePermission({ id: 'p1', sessionId: 's1', kind: 'tool', tool: 'Bash', input: { command: 'npm test' } }),
+    });
+    await flush();
+    expect(rec.calls).toHaveLength(1);
+    expect(rec.calls[0]?.payload.title).toBe('Needs approval · myproj');
+    expect(rec.calls[0]?.payload.body).toBe('Bash: npm test\nmyproj: Refactor');
+  });
+
+  it('question permission uses the first question text', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      sessionInfo: () => ({ project: 'myproj', title: 'Refactor' }),
+      now: () => 10_000,
+      warmupMs: 0,
+    });
+    notifier.observe({
+      type: 'permission.request',
+      request: makePermission({ id: 'p1', sessionId: 's1', kind: 'question', input: { questions: [{ question: 'Which DB?' }] } }),
+    });
+    await flush();
+    expect(rec.calls[0]?.payload.title).toBe('Question · myproj');
+    expect(rec.calls[0]?.payload.body).toBe('Which DB?\nmyproj: Refactor');
+  });
+
+  it('question permission falls back without a question', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      sessionInfo: () => ({ project: 'myproj', title: 'Refactor' }),
+      now: () => 10_000,
+      warmupMs: 0,
+    });
+    notifier.observe({
+      type: 'permission.request',
+      request: makePermission({ id: 'p1', sessionId: 's1', kind: 'question', input: {} }),
+    });
+    await flush();
+    expect(rec.calls[0]?.payload.body).toBe('Claude is asking you something\nmyproj: Refactor');
+  });
+
+  it('plan permission uses the first plan line without markers', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      sessionInfo: () => ({ project: 'myproj', title: 'Refactor' }),
+      now: () => 10_000,
+      warmupMs: 0,
+    });
+    notifier.observe({
+      type: 'permission.request',
+      request: makePermission({ id: 'p1', sessionId: 's1', kind: 'plan', input: { plan: '\n## Add tests\nsecond line' } }),
+    });
+    await flush();
+    expect(rec.calls[0]?.payload.title).toBe('Plan ready · myproj');
+    expect(rec.calls[0]?.payload.body).toBe('Add tests\nmyproj: Refactor');
+  });
+
+  it('waiting upsert says what is wanted', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      now: () => 10_000,
+      warmupMs: 0,
+    });
+    notifier.baseline([makeSession({ id: 's1', status: 'running', project: 'myproj', title: 'Refactor' })], []);
+    notifier.observe({ type: 'session.upsert', session: makeSession({ id: 's1', status: 'waiting', project: 'myproj', title: 'Refactor' }) });
+    await flush();
+    expect(rec.calls[0]?.payload.title).toBe('Needs you · myproj');
+    expect(rec.calls[0]?.payload.body).toBe('Waiting for your input\nmyproj: Refactor');
+  });
+
+  it('finished uses the root final text', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      now: () => 10_000,
+      warmupMs: 0,
+      sessionText: () => ({ lastText: 'All done here' }),
+    });
+    notifier.baseline([makeSession({ id: 's1', status: 'running', project: 'myproj', title: 'Refactor' })], []);
+    notifier.observe({ type: 'session.upsert', session: makeSession({ id: 's1', status: 'done', project: 'myproj', title: 'Refactor' }) });
+    await flush();
+    expect(rec.calls[0]?.payload.title).toBe('Finished · myproj');
+    expect(rec.calls[0]?.payload.body).toBe('All done here\nmyproj: Refactor');
+  });
+
+  it('finished falls back to Done without text', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      now: () => 10_000,
+      warmupMs: 0,
+    });
+    notifier.baseline([makeSession({ id: 's1', status: 'running', project: 'myproj', title: 'Refactor' })], []);
+    notifier.observe({ type: 'session.upsert', session: makeSession({ id: 's1', status: 'done', project: 'myproj', title: 'Refactor' }) });
+    await flush();
+    expect(rec.calls[0]?.payload.body).toBe('Done\nmyproj: Refactor');
+  });
+
+  it('error uses the recorded message else the fallback', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      now: () => 10_000,
+      warmupMs: 0,
+      sessionText: () => ({ error: 'Boom failed' }),
+    });
+    notifier.baseline([makeSession({ id: 's1', status: 'running', project: 'myproj', title: 'Refactor' })], []);
+    notifier.observe({ type: 'session.upsert', session: makeSession({ id: 's1', status: 'error', project: 'myproj', title: 'Refactor' }) });
+    await flush();
+    expect(rec.calls[0]?.payload.title).toBe('Error · myproj');
+    expect(rec.calls[0]?.payload.body).toBe('Boom failed\nmyproj: Refactor');
+
+    const rec2 = makeRecorder();
+    const notifier2 = createPushNotifier({
+      store,
+      send: rec2.send,
+      subject: 'mailto:test@example.com',
+      now: () => 10_000,
+      warmupMs: 0,
+    });
+    notifier2.baseline([makeSession({ id: 's1', status: 'running', project: 'myproj', title: 'Refactor' })], []);
+    notifier2.observe({ type: 'session.upsert', session: makeSession({ id: 's1', status: 'error', project: 'myproj', title: 'Refactor' }) });
+    await flush();
+    expect(rec2.calls[0]?.payload.body).toBe('The session stopped with an error\nmyproj: Refactor');
+  });
+
+  it('redacts secrets from the lock-screen payload', async () => {
+    const secret = 'sk-live-abcdef123456';
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      sessionInfo: () => ({ project: 'myproj', title: 'Refactor' }),
+      now: () => 10_000,
+      warmupMs: 0,
+      redact: (text) => text.split(secret).join('[secret:TOKEN]'),
+    });
+    notifier.observe({
+      type: 'permission.request',
+      request: makePermission({ id: 'p1', sessionId: 's1', kind: 'tool', tool: 'Bash', input: { command: `curl ${secret}` } }),
+    });
+    await flush();
+    const payload = JSON.stringify(rec.calls[0]?.payload);
+    expect(payload).not.toContain(secret);
+    expect(payload).toContain('[secret:TOKEN]');
+  });
+
+  it('collapses whitespace in body lines', async () => {
+    const store = makeFakeStore([makeSub('https://push.example/1')]);
+    const rec = makeRecorder();
+    const notifier = createPushNotifier({
+      store,
+      send: rec.send,
+      subject: 'mailto:test@example.com',
+      now: () => 10_000,
+      warmupMs: 0,
+      sessionText: () => ({ lastText: 'line1\n  line2\tline3' }),
+    });
+    notifier.baseline([makeSession({ id: 's1', status: 'running', project: 'myproj', title: 'Refactor' })], []);
+    notifier.observe({ type: 'session.upsert', session: makeSession({ id: 's1', status: 'done', project: 'myproj', title: 'Refactor' }) });
+    await flush();
+    expect(rec.calls[0]?.payload.body).toBe('line1 line2 line3\nmyproj: Refactor');
   });
 });

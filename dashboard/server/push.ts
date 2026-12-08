@@ -315,6 +315,10 @@ export interface NotifierDeps {
   subject: string;
   /** Current project/title of a session, for permission.request (which carries neither). */
   sessionInfo?: (sessionId: string) => Pick<SessionSummary, 'project' | 'title'> | undefined;
+  /** Final text and error of a session's root node, for finished/error pushes. */
+  sessionText?: (sessionId: string) => { lastText?: string; error?: string } | undefined;
+  /** Redacts lock-screen text (defaults to identity; the server passes secret redaction). */
+  redact?: (text: string) => string;
   now?: () => number;
   /** After start/baseline, events only update state for this long (default 45_000). */
   warmupMs?: number;
@@ -358,6 +362,47 @@ function formatSessionLabel(info?: Pick<SessionSummary, 'project' | 'title'>): s
   return info.project || info.title || undefined;
 }
 
+// Lock-screen lines are single-line: collapse runs of whitespace.
+function collapseWs(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function projectSuffix(project?: string): string {
+  const clean = project ? collapseWs(project) : '';
+  return clean ? ` · ${clean}` : '';
+}
+
+function toolSummary(input: Record<string, unknown>): string | undefined {
+  // First identifying field that is a string, in a fixed order.
+  for (const key of ['command', 'file_path', 'path', 'url', 'pattern', 'description'] as const) {
+    const value = input[key];
+    if (typeof value === 'string' && collapseWs(value)) return collapseWs(value);
+  }
+  return undefined;
+}
+
+function questionText(input: Record<string, unknown>): string | undefined {
+  const questions = input.questions;
+  if (!Array.isArray(questions)) return undefined;
+  const first = questions[0] as { question?: unknown } | undefined;
+  if (first && typeof first.question === 'string' && collapseWs(first.question)) {
+    return collapseWs(first.question);
+  }
+  return undefined;
+}
+
+function planHeadline(input: Record<string, unknown>): string | undefined {
+  if (typeof input.plan !== 'string') return undefined;
+  for (const line of input.plan.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // Strip markdown heading markers and surrounding spaces.
+    const stripped = trimmed.replace(/^[#\s]+/, '').trim();
+    if (stripped) return collapseWs(stripped);
+  }
+  return undefined;
+}
+
 function workerKey(w: Pick<WorkerTask, 'lane' | 'repo' | 'slug'>): string {
   return `${w.lane}/${w.repo}/${w.slug}`;
 }
@@ -371,6 +416,7 @@ function workerTitle(state: 'ok' | 'not-ok' | 'unfinished'): string {
 export function createPushNotifier(deps: NotifierDeps): PushNotifier {
   const now = deps.now ?? Date.now;
   const warmupMs = deps.warmupMs ?? DEFAULT_WARMUP_MS;
+  const redact = deps.redact ?? ((text: string) => text);
   const lastStatus = new Map<string, Status>();
   const workerStates = new Map<string, WorkerTask['state']>();
   const openWaits = new Set<string>();
@@ -434,12 +480,14 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
 
     const tag = session.id;
     const url = `/?session=${encodeURIComponent(session.id)}`;
-    const body = formatSessionLabel(session) ?? session.id;
+    const context = collapseWs(formatSessionLabel(session) ?? session.id);
 
     if (next === 'waiting') {
       if (!openWaits.has(session.id)) {
         openWaits.add(session.id);
-        notify('waiting', makePayload('Needs you', body, tag, url));
+        const title = `Needs you${projectSuffix(session.project)}`;
+        const body = `Waiting for your input\n${context}`;
+        notify('waiting', makePayload(redact(title), redact(body), tag, url));
       }
       return;
     }
@@ -452,11 +500,20 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
       if (last !== undefined && now() - last < FINISHED_COOLDOWN_MS) return;
       lastFinished.set(session.id, now());
       capMap(lastFinished);
-      notify('finished', makePayload('Finished', body, tag, url));
+      const rawText = deps.sessionText?.(session.id)?.lastText;
+      const collapsed = rawText ? collapseWs(rawText) : '';
+      // First ~140 chars of the final assistant text; the payload cap still applies.
+      const line = collapsed ? collapseWs(collapsed.slice(0, 140)) || 'Done' : 'Done';
+      const title = `Finished${projectSuffix(session.project)}`;
+      notify('finished', makePayload(redact(title), redact(`${line}\n${context}`), tag, url));
     } else if (next === 'error') {
       // A plan-limit error carries its own notice (notifyLimit): skip the generic one.
       if (session.limitReached) return;
-      notify('error', makePayload('Error', body, tag, url));
+      const rawError = deps.sessionText?.(session.id)?.error;
+      const collapsed = rawError ? collapseWs(rawError) : '';
+      const line = collapsed || 'The session stopped with an error';
+      const title = `Error${projectSuffix(session.project)}`;
+      notify('error', makePayload(redact(title), redact(`${line}\n${context}`), tag, url));
     }
   }
 
@@ -465,13 +522,28 @@ export function createPushNotifier(deps: NotifierDeps): PushNotifier {
     if (openWaits.has(req.sessionId)) return;
     openWaits.add(req.sessionId);
 
-    const suffix = req.kind === 'question' ? ': question' : req.kind === 'plan' ? ': plan approval' : '';
-    const title = `Needs you${suffix}`;
-    const who = formatSessionLabel(deps.sessionInfo?.(req.sessionId)) ?? 'a session';
-    // Not req.title: it can hold a command line or file path, shown on the lock screen.
-    const body = who;
+    const info = deps.sessionInfo?.(req.sessionId);
+    const who = collapseWs(formatSessionLabel(info) ?? 'a session');
     const url = `/?session=${encodeURIComponent(req.sessionId)}`;
-    notify('waiting', makePayload(title, body, req.sessionId, url));
+    let title: string;
+    let line: string;
+    if (req.kind === 'question') {
+      title = `Question${projectSuffix(info?.project)}`;
+      line = questionText(req.input) ?? 'Claude is asking you something';
+    } else if (req.kind === 'plan') {
+      title = `Plan ready${projectSuffix(info?.project)}`;
+      line = planHeadline(req.input) ?? 'Plan ready for approval';
+    } else {
+      title = `Needs approval${projectSuffix(info?.project)}`;
+      const titled = typeof req.title === 'string' ? collapseWs(req.title) : '';
+      if (titled) {
+        line = titled;
+      } else {
+        const summary = toolSummary(req.input);
+        line = summary ? `${req.tool}: ${summary}` : req.tool;
+      }
+    }
+    notify('waiting', makePayload(redact(title), redact(`${line}\n${who}`), req.sessionId, url));
   }
 
   function handleWorkersUpdate(workers: WorkerTask[]): void {
