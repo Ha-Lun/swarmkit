@@ -7,6 +7,8 @@ description: Use when handing a self-contained implementation task to a headless
 
 `opencode-task` runs one headless `opencode run` task on its own branch and worktree. It shares its code with `agy-task`, so the commands and `result.json` are the same. You stay the administrator: you decide what to hand off, then review and merge the result yourself. For when to delegate and how to split a plan, follow `delegate-implementation`.
 
+**Paused?** When `agy-task lane` reports `go off`, OpenCode is paused (switch file `~/.config/swarmkit/opencode-off`; remove it to turn OpenCode back on): every worker goes to agy, test-running work included (you run the tests), and cross-review of an agy branch is `agy-task --review --model neon --effort high`. A client repo not cleared for Google still never goes to agy: do that work in the main session (or `junior-dev`/`test-writer`) and tell the user no worker lane is available. `opencode-task start|resume` refuses while the switch file exists.
+
 ## Run
 
 ```bash

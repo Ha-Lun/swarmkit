@@ -75,6 +75,13 @@ chat.
   first opencode run in a repo `opencode-task client-repo` must be known;
   review roles keep their lanes. agy has no shell, so you run the verify
   after an agy task lands (cap its output, e.g. `| tail -n 40`).
+  When `agy-task lane` reports `go off`, OpenCode is paused (switch file
+  `~/.config/swarmkit/opencode-off`; remove it to turn OpenCode back on):
+  every worker goes to agy, test-running work included (you run the tests),
+  and cross-review of an agy branch is `agy-task --review --model neon
+  --effort high`. A client repo not cleared for Google still never goes to
+  agy: do that work in the main session (or `junior-dev`/`test-writer`) and
+  tell the user no worker lane is available.
   - Hydrogen (`--model hydrogen`, high by default), when the lane is agy: implementation from an
     approved plan, including domain work (a specialist's "use proactively"
     means `agy-task --agent <name>`, not the Claude subagent); writing tests;

@@ -43,6 +43,8 @@ Workers may only use the allowlisted models in scripts/agy-task (BACKENDS 'allow
 
 Cross-review: `opencode-task --review` (lane default model) reviews every branch an agy worker wrote; `agy-task --review --model neon --effort high` reviews a branch an OpenCode worker wrote.
 
+When `agy-task lane` reports `go off`, OpenCode is paused (switch file `~/.config/swarmkit/opencode-off`; remove it to turn OpenCode back on): every worker goes to agy, test-running work included (you run the tests), and cross-review of an agy branch is `agy-task --review --model neon --effort high`. A client repo not cleared for Google still never goes to agy: do that work in the main session (or `junior-dev`/`test-writer`) and tell the user no worker lane is available.
+
 If a Hydrogen high task fails after its one resume, start it fresh on Hydrogen xhigh (`--model hydrogen --effort xhigh`). If the preferred worker fails twice on the same kind of task, use another one. If none is available, Claude's own `junior-dev` (mechanical edits) and `test-writer` (tests) subagents are the fallback.
 
 ## 3. Write the prompt
