@@ -45,4 +45,32 @@ describe('UsagePanel stale', () => {
     expect(html).not.toContain('stale · updated');
     expect(html).not.toContain('Retry');
   });
+
+  it('hides the OpenCode card when report.opencode.off is true', () => {
+    const r = report();
+    const withOn = renderToStaticMarkup(
+      createElement(UsagePanel, {
+        report: r,
+        loading: false,
+        onRefresh: () => undefined,
+      }),
+    );
+    expect(withOn).toContain('is-opencode');
+    expect(withOn).toContain('OpenCode');
+
+    const withOff = renderToStaticMarkup(
+      createElement(UsagePanel, {
+        report: {
+          ...r,
+          opencode: { available: false, off: true, asOf: null, windows: [] },
+        },
+        loading: false,
+        onRefresh: () => undefined,
+      }),
+    );
+    expect(withOff).not.toContain('is-opencode');
+    expect(withOff).not.toContain('OpenCode');
+    expect(withOff).toContain('is-claude');
+    expect(withOff).toContain('is-agy');
+  });
 });

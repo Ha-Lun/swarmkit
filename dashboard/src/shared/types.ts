@@ -344,6 +344,8 @@ export interface RuntimesResponse {
   claude: boolean;
   opencode: boolean;
   agy: boolean;
+  /** True when the server's opencode-off switch disables OpenCode regardless of PATH. */
+  opencodeOff?: boolean;
 }
 
 /** Max images per message and max decoded bytes per image. */
@@ -447,7 +449,7 @@ export interface UsageReport {
     sevenDaySonnet?: UsageLimit;
     source?: 'probe' | 'session';
   };
-  opencode: UsageSource & { windows: UsageWindow[]; limits?: GoLimit[]; limitsError?: string };   // days 1, 7, 30: tokens + costUsd (estimated); Go plan limits from opencode.ai (server-side key)
+  opencode: UsageSource & { windows: UsageWindow[]; limits?: GoLimit[]; limitsError?: string; off?: boolean };   // days 1, 7, 30: tokens + costUsd (estimated); Go plan limits from opencode.ai (server-side key)
   agy: UsageSource & { windows: UsageWindow[]; limits?: { group: string; window: '5h' | 'weekly'; utilization: number | null; resetsAt: string | null }[] };        // days 1, 7: tokens, runs, stopped + plan limits from `agy -p /usage`
 }
 

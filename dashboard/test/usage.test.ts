@@ -17,13 +17,18 @@ import { createUsageState, getUsage, noteRateLimit } from '../server/usage.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// Every test runs against an empty XDG_DATA_HOME: the Go collector never reads the real
-// opencode auth.json nor calls the network (no entry -> 'opencode not signed in').
+// Every test runs against an empty XDG_DATA_HOME and XDG_CONFIG_HOME: the Go collector
+// never reads the real opencode auth.json nor calls the network, and a real
+// opencode-off file on the machine never affects existing tests.
 const realXdg = process.env.XDG_DATA_HOME;
+const realConfigXdg = process.env.XDG_CONFIG_HOME;
 let emptyXdg: string;
+let emptyConfigXdg: string;
 beforeAll(async () => {
   emptyXdg = await mkdtemp(join(tmpdir(), 'usage-xdg-empty-'));
+  emptyConfigXdg = await mkdtemp(join(tmpdir(), 'usage-config-empty-'));
   process.env.XDG_DATA_HOME = emptyXdg;
+  process.env.XDG_CONFIG_HOME = emptyConfigXdg;
   vi.stubGlobal('fetch', async () => {
     throw new Error('network disabled in tests');
   });
@@ -32,7 +37,10 @@ afterAll(async () => {
   vi.unstubAllGlobals();
   if (realXdg === undefined) delete process.env.XDG_DATA_HOME;
   else process.env.XDG_DATA_HOME = realXdg;
+  if (realConfigXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = realConfigXdg;
   await rm(emptyXdg, { recursive: true, force: true });
+  await rm(emptyConfigXdg, { recursive: true, force: true });
 });
 /** Epoch seconds a day ahead of the real clock: session records with it are never stale. */
 const FUTURE_RESET = Math.floor(Date.now() / 1000) + 86_400;
@@ -1136,5 +1144,89 @@ describe('opencode Go limits', () => {
       db.exec('ROLLBACK');
       db.close();
     }
+  });
+});
+
+describe('opencode-off switch', () => {
+  let cfgDir = '';
+  let dataDir = '';
+  let prevCfg: string | undefined;
+  let prevData: string | undefined;
+
+  beforeEach(async () => {
+    prevCfg = process.env.XDG_CONFIG_HOME;
+    prevData = process.env.XDG_DATA_HOME;
+    cfgDir = await mkdtemp(join(tmpdir(), 'usage-off-cfg-'));
+    dataDir = await mkdtemp(join(tmpdir(), 'usage-off-data-'));
+    process.env.XDG_CONFIG_HOME = cfgDir;
+    process.env.XDG_DATA_HOME = dataDir;
+    await mkdir(join(dataDir, 'opencode'), { recursive: true });
+    await writeFile(join(dataDir, 'opencode', 'auth.json'), JSON.stringify({ 'opencode-go': { type: 'api', key: 'sk-test' } }));
+  });
+
+  afterEach(async () => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    if (prevData === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = prevData;
+    await rm(cfgDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('skips opencode stats and Go limits when off, then collects again once removed', async () => {
+    const offFile = join(cfgDir, 'swarmkit', 'opencode-off');
+    await mkdir(join(cfgDir, 'swarmkit'), { recursive: true });
+    await writeFile(offFile, '');
+
+    const stats = fakeStats({
+      '1': JSON.stringify({ tokens: { input: 10 }, cost: 0.1 }),
+      '7': JSON.stringify({ tokens: { input: 20 }, cost: 0.2 }),
+      '30': JSON.stringify({ tokens: { input: 30 }, cost: 0.3 }),
+    });
+    const fetchCalls: string[] = [];
+    const mockFetch = (async (url: unknown) => {
+      fetchCalls.push(String(url));
+      return new Response(
+        JSON.stringify({
+          usage: {
+            rolling: { status: 'ok', percent: 15, resetsAt: '2026-10-29T12:00:00.000Z' },
+          },
+        }),
+        { status: 200 },
+      );
+    }) as typeof globalThis.fetch;
+
+    const state = createUsageState();
+    const opts: UsageOptions = {
+      execFile: stats.exec,
+      fetch: mockFetch,
+      queryFactory: noProbeFactory,
+      taskDir: join(tmpdir(), 'no-such-off-agy'),
+      state,
+    };
+
+    const offReport = await getUsage(opts);
+    expect(opencodeCallsOnly(stats.calls)).toHaveLength(0);
+    expect(fetchCalls).toHaveLength(0);
+    expect(offReport.opencode).toEqual({ available: false, off: true, asOf: null, windows: [] });
+
+    // Removing the switch file restores collection immediately on the next call.
+    await rm(offFile);
+    const onReport = await getUsage(opts);
+    expect(opencodeCallsOnly(stats.calls)).toHaveLength(3);
+    expect(fetchCalls).toHaveLength(1);
+    expect(onReport.opencode.available).toBe(true);
+    expect(onReport.opencode.off).toBeUndefined();
+    expect(onReport.opencode.windows[0]).toMatchObject({ days: 1, tokens: 10 });
+    expect(onReport.opencode.limits).toEqual([
+      { window: 'rolling', utilization: 15, resetsAt: '2026-10-29T12:00:00.000Z', limited: false },
+    ]);
+
+    // Re-creating the switch file takes effect even while the cache is still warm.
+    await writeFile(offFile, '');
+    const offAgain = await getUsage(opts);
+    expect(opencodeCallsOnly(stats.calls)).toHaveLength(3);
+    expect(fetchCalls).toHaveLength(1);
+    expect(offAgain.opencode).toEqual({ available: false, off: true, asOf: null, windows: [] });
   });
 });
