@@ -136,13 +136,15 @@ def note(report, now=None):
         parts.append("Hand the rest of this task to a worker now: write a self-contained brief and start "
                      "the worker on the lane `agy-task lane` prints. Keep your own turns to review and merge.")
     else:
-        parts.append("Send all implementation, tests, surveys and second-opinion reviews to agy/opencode "
-                     "workers; spend your own turns on planning, security and final review only.")
+        parts.append("Send all implementation, tests, surveys and second-opinion reviews to workers "
+                     "(the lane `agy-task lane` prints); spend your own turns on planning, security and final review only.")
     parts.append("Batch tool calls and avoid reading large files yourself.")
     if lanes:
         parts.append("Worker plans: " + ", ".join(f"{n} {v}%" for n, v in lanes) + ".")
     if full and open_lanes:
         parts.append(f"{' and '.join(full)} is near its limit: use {' or '.join(open_lanes)}.")
+    elif len(full) == 1:
+        parts.append(f"{full[0]} is near its limit: tell the user before starting large work.")
     elif full:
         parts.append("Both worker lanes are near their limits: tell the user before starting large work.")
     return " ".join(parts)

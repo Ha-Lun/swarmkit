@@ -1169,12 +1169,28 @@ def window_headroom(w, now):
     return rem * min(1.0, rem / tlf)
 
 
+def opencode_off_file():
+    x = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(os.path.abspath(x)) if x and os.path.isabs(x) else Path.home() / ".config"
+    return base / "swarmkit" / "opencode-off"
+
+
+def opencode_off():
+    """Live switch file check; present means OpenCode workers and Go usage checks are off."""
+    try:
+        return opencode_off_file().exists()
+    except OSError:
+        return False
+
+
 def lane_state(reading, now):
     """(headroom 0-1 free, note) for one lane, or (None, reason) when blocked.
-    Blocked: permanent failure, a rate-limited window, or any window <5% left
-    whose reset is still in the future. A window past its reset counts as
-    unknown (headroom 0.5), not full: the cached reading is stale until a
-    fresh fetch replaces it."""
+    Blocked: off via switch file, permanent failure, a rate-limited window, or
+    any window <5% left whose reset is still in the future. A window past its
+    reset counts as unknown (headroom 0.5), not full: the cached reading is
+    stale until a fresh fetch replaces it."""
+    if reading.get("off"):
+        return None, f"off (remove {opencode_off_file()} to re-enable)"
     fail = reading.get("fail")
     if fail == "permanent":
         return None, f"blocked: {reading.get('error') or 'unavailable'}"
@@ -1241,7 +1257,7 @@ def _cached_reading(entry, now):
     at, r = entry.get("at"), entry.get("reading")
     if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
         return None
-    if not isinstance(r, dict) or r.get("fail") not in (None, "permanent", "transient") or not isinstance(r.get("windows"), list):
+    if not isinstance(r, dict) or r.get("off") or r.get("fail") not in (None, "permanent", "transient") or not isinstance(r.get("windows"), list):
         return None
     if r.get("error") is not None and not (isinstance(r["error"], str) and r["error"].isprintable() and len(r["error"]) < 200):
         return None
@@ -1275,7 +1291,10 @@ def _fetch_all(need):
 def lane_readings(now, fetch_agy=agy_reading, fetch_go=go_reading):
     env = os.environ.get("SWARMKIT_LANE_CACHE", "")
     cache = Path(env) if env and os.path.isabs(env) else Path.home() / ".swarmkit-lane.json"
-    fetchers = {"agy": fetch_agy, "opencode": fetch_go}
+    oc_off = opencode_off()
+    fetchers = {"agy": fetch_agy} if oc_off else {"agy": fetch_agy, "opencode": fetch_go}
+    def go_or_off(r):
+        return {"off": True, "windows": []} if oc_off else r["opencode"]
     try:
         lock_fd = os.open(f"{cache}.lock", os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
                           | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
@@ -1288,7 +1307,7 @@ def lane_readings(now, fetch_agy=agy_reading, fetch_go=go_reading):
             lock_fd = None
     if lock_fd is None:  # no usable lock file: read live, cache nothing
         r = _fetch_all(fetchers)
-        return r["agy"], r["opencode"]
+        return r["agy"], go_or_off(r)
     try:
         deadline = time.monotonic() + LANE_LOCK_WAIT_S
         while True:
@@ -1298,7 +1317,7 @@ def lane_readings(now, fetch_agy=agy_reading, fetch_go=go_reading):
             except BlockingIOError:
                 if time.monotonic() > deadline:
                     busy = {"fail": "transient", "error": "lane cache lock busy", "windows": []}
-                    return busy, dict(busy)
+                    return busy, ({"off": True, "windows": []} if oc_off else dict(busy))
                 time.sleep(0.5)
         try:
             raw = json.loads(_read_own_file(cache))
@@ -1324,7 +1343,7 @@ def lane_readings(now, fetch_agy=agy_reading, fetch_go=go_reading):
                 except OSError:
                     pass
                 raise
-        return readings["agy"], readings["opencode"]
+        return readings["agy"], go_or_off(readings)
     finally:
         os.close(lock_fd)  # releases the flock
 
@@ -2093,6 +2112,11 @@ def main():
         def refuse(m):
             print(m, file=sys.stderr)
             sys.exit(2)
+        if PROG == "opencode-task" and opencode_off():
+            f = opencode_off_file()
+            if agy_lead:
+                refuse(f"{PROG}: OpenCode is off and agy-task is not available here; do the work yourself. Remove {f} to turn it back on.")
+            refuse(f"{PROG}: OpenCode is off; use agy-task. Remove {f} to turn it back on.")
         if CLI == "opencode" and opencode and not manual:
             refuse(f"{PROG}: OpenCode never starts opencode workers; use your own subagents (task tool), or agy-task for an agy worker.")
         if CLI == "opencode" and not (claude or manual or agy_lead):  # agy_lead: a dashboard agy lead session

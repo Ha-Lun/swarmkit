@@ -38,7 +38,21 @@ def agy_payload(groups):
     return json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": groups}}})
 
 
-class PickLaneTests(unittest.TestCase):
+class _TempXdgConfig(unittest.TestCase):
+    def setUp(self):
+        self.xdg_dir = tempfile.TemporaryDirectory()
+        self._old_xdg_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = self.xdg_dir.name
+
+    def tearDown(self):
+        if self._old_xdg_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self._old_xdg_config
+        self.xdg_dir.cleanup()
+
+
+class PickLaneTests(_TempXdgConfig):
     def test_agy_low_5h_picks_opencode(self):
         agy = reading([win("5h", 0.10, iso(NOW + 3600))])
         go = reading([win("rolling", 0.60, iso(NOW + 3600))])
@@ -102,7 +116,7 @@ class PickLaneTests(unittest.TestCase):
         self.assertIn("blocked", reason2)
 
 
-class WindowHeadroomTests(unittest.TestCase):
+class WindowHeadroomTests(_TempXdgConfig):
     def test_weekly_on_pace(self):
         w = win("weekly", 0.50, iso(NOW + 0.5 * WEEK), length_s=WEEK)
         self.assertAlmostEqual(agy_task.window_headroom(w, NOW), 0.50)
@@ -141,7 +155,7 @@ class WindowHeadroomTests(unittest.TestCase):
         self.assertAlmostEqual(agy_task.window_headroom(future, NOW), 0.05)
 
 
-class LaneCmdBatchTests(unittest.TestCase):
+class LaneCmdBatchTests(_TempXdgConfig):
     def test_batch_spreads_across_lanes(self):
         agy = reading([win("5h", 0.80)])
         go = reading([win("rolling", 0.80)])
@@ -265,8 +279,9 @@ class AgyReadingTests(unittest.TestCase):
         self.assertEqual(r["windows"], [])
 
 
-class LaneCacheTests(unittest.TestCase):
+class LaneCacheTests(_TempXdgConfig):
     def setUp(self):
+        super().setUp()
         self.d = tempfile.TemporaryDirectory()
         self.old = os.environ.get("SWARMKIT_LANE_CACHE")
         self.cache = Path(self.d.name) / "lane.json"
@@ -278,6 +293,7 @@ class LaneCacheTests(unittest.TestCase):
         else:
             os.environ["SWARMKIT_LANE_CACHE"] = self.old
         self.d.cleanup()
+        super().tearDown()
 
     def test_cached_within_ttl_and_mode_0600(self):
         counts = {"agy": 0, "go": 0}
@@ -416,7 +432,7 @@ class RunningByLaneTests(unittest.TestCase):
         self.assertEqual(counts, {"agy": 2, "opencode": 1})
 
 
-class LaneCliTests(unittest.TestCase):
+class LaneCliTests(_TempXdgConfig):
     def test_cli_outside_git_repo_uses_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "lane.json"
@@ -433,6 +449,26 @@ class LaneCliTests(unittest.TestCase):
                                capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(r.stdout.startswith(("agy ", "opencode ")), r.stdout)
+
+    def test_cli_lane_with_opencode_off_uses_only_agy_cache(self):
+        switch = Path(self.xdg_dir.name) / "swarmkit" / "opencode-off"
+        switch.parent.mkdir(parents=True, exist_ok=True)
+        switch.write_text("")
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "lane.json"
+            now = time.time()
+            cache.write_text(json.dumps({
+                "agy": {"at": now, "reading": reading([win("5h", 0.90, iso(now + 3600))])},
+            }))
+            env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "OPENCODE", "SWARMKIT_AGY_LEAD")}
+            env["SWARMKIT_LANE_CACHE"] = str(cache)
+            env["AGY_TASK_DIR"] = str(Path(tmp) / "agy-tasks")
+            env["OPENCODE_TASK_DIR"] = str(Path(tmp) / "go-tasks")
+            r = subprocess.run([sys.executable, str(HERE / "agy-task"), "lane"], cwd=tmp, env=env,
+                               capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("agy "), r.stdout)
+        self.assertIn(f"go off (remove {switch} to re-enable)", r.stdout)
 
 
 TOKEN = "sk-test-0f3a-not-real"
@@ -579,7 +615,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class GoFetchTests(unittest.TestCase):
+class GoFetchTests(_TempXdgConfig):
     @classmethod
     def setUpClass(cls):
         cls.srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
@@ -814,6 +850,155 @@ class StartOrderTests(unittest.TestCase):
         start = src.index('if a.cmd == "start":')
         self.assertLess(src.index('base = sh("git", "rev-parse", a.base', start),
                         src.index("task.mkdir", start))
+
+
+class OpencodeOffTests(_TempXdgConfig):
+    def setUp(self):
+        super().setUp()
+        self.d = tempfile.TemporaryDirectory()
+        self.old_cache = os.environ.get("SWARMKIT_LANE_CACHE")
+        self.cache = Path(self.d.name) / "lane.json"
+        os.environ["SWARMKIT_LANE_CACHE"] = str(self.cache)
+        self.switch = Path(self.xdg_dir.name) / "swarmkit" / "opencode-off"
+
+    def tearDown(self):
+        if self.old_cache is None:
+            os.environ.pop("SWARMKIT_LANE_CACHE", None)
+        else:
+            os.environ["SWARMKIT_LANE_CACHE"] = self.old_cache
+        self.d.cleanup()
+        super().tearDown()
+
+    def _enable_off(self):
+        self.switch.parent.mkdir(parents=True, exist_ok=True)
+        self.switch.write_text("")
+
+    def test_opencode_off_file_and_live_toggle(self):
+        self.assertEqual(agy_task.opencode_off_file(), self.switch)
+        self.assertFalse(agy_task.opencode_off())
+        self._enable_off()
+        self.assertTrue(agy_task.opencode_off())
+        self.switch.unlink()
+        self.assertFalse(agy_task.opencode_off())
+
+        # Relative or blank XDG_CONFIG_HOME falls back to ~/.config
+        with mock.patch.object(Path, "home", return_value=Path("/fake/home")):
+            for bad in ("", "   ", "relative/dir"):
+                os.environ["XDG_CONFIG_HOME"] = bad
+                self.assertEqual(agy_task.opencode_off_file(), Path("/fake/home/.config/swarmkit/opencode-off"))
+        os.environ["XDG_CONFIG_HOME"] = self.xdg_dir.name
+
+        with mock.patch.object(Path, "exists", side_effect=OSError("perm")):
+            self.assertFalse(agy_task.opencode_off())
+
+    def test_off_and_agy_healthy_picks_agy_and_skips_go(self):
+        self._enable_off()
+        go_calls = 0
+        def fg():
+            nonlocal go_calls
+            go_calls += 1
+            return reading([win("rolling", 0.99)])
+        agy, go = agy_task.lane_readings(NOW, fetch_agy=lambda: reading([win("5h", 0.20)]), fetch_go=fg)
+        self.assertEqual(go_calls, 0)
+        self.assertEqual(go, {"off": True, "windows": []})
+        lane, reason = agy_task.pick_lane(agy, go, {"agy": 5, "opencode": 0}, NOW)
+        self.assertEqual(lane, "agy")
+        self.assertIn(f"go off (remove {self.switch} to re-enable)", reason)
+
+    def test_off_and_agy_blocked_returns_none_and_skips_go(self):
+        self._enable_off()
+        go_calls = 0
+        def fg():
+            nonlocal go_calls
+            go_calls += 1
+            return reading([win("rolling", 0.99)])
+        agy, go = agy_task.lane_readings(NOW, fetch_agy=lambda: reading([win("5h", 0.02, iso(NOW + 3600))]), fetch_go=fg)
+        self.assertEqual(go_calls, 0)
+        lane, reason = agy_task.pick_lane(agy, go, {"agy": 0, "opencode": 0}, NOW)
+        self.assertIsNone(lane)
+        self.assertIn("blocked", reason)
+        self.assertIn(f"go off (remove {self.switch} to re-enable)", reason)
+
+    def test_off_and_lock_busy_does_not_pick_opencode(self):
+        import fcntl
+        self._enable_off()
+        go_calls = 0
+        def fg():
+            nonlocal go_calls
+            go_calls += 1
+            return reading([win("rolling", 0.99)])
+        fd = os.open(f"{self.cache}.lock", os.O_CREAT | os.O_WRONLY, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        old = agy_task.LANE_LOCK_WAIT_S
+        agy_task.LANE_LOCK_WAIT_S = 0.6
+        try:
+            a, g = agy_task.lane_readings(NOW, fetch_agy=lambda: 1 / 0, fetch_go=fg)
+        finally:
+            agy_task.LANE_LOCK_WAIT_S = old
+            os.close(fd)
+        self.assertEqual(go_calls, 0)
+        self.assertEqual(a["error"], "lane cache lock busy")
+        self.assertEqual(g, {"off": True, "windows": []})
+        lane, _ = agy_task.pick_lane(a, g, {"agy": 5, "opencode": 0}, NOW)
+        self.assertEqual(lane, "agy")
+
+    def test_off_and_no_lock_skips_go_and_writes_no_cache(self):
+        self._enable_off()
+        os.mkfifo(f"{self.cache}.lock")
+        go_calls = 0
+        def fg():
+            nonlocal go_calls
+            go_calls += 1
+            return reading([win("rolling", 0.99)])
+        a, g = agy_task.lane_readings(NOW, fetch_agy=lambda: reading([win("5h", 0.80)]), fetch_go=fg)
+        self.assertEqual(go_calls, 0)
+        self.assertEqual(a["windows"][0]["remaining"], 0.80)
+        self.assertEqual(g, {"off": True, "windows": []})
+        self.assertFalse(self.cache.exists())
+
+    def test_off_reading_never_written_to_or_read_from_cache(self):
+        self._enable_off()
+        # Pre-seed cache with a fresh opencode entry: opencode must be ignored and not written back
+        self.cache.write_text(json.dumps({
+            "opencode": {"at": NOW, "reading": reading([win("rolling", 0.95)])},
+        }))
+        go_calls = 0
+        def fg():
+            nonlocal go_calls
+            go_calls += 1
+            return reading([win("rolling", 0.95)])
+        a, g = agy_task.lane_readings(NOW, fetch_agy=lambda: reading([win("5h", 0.60)]), fetch_go=fg)
+        self.assertEqual(go_calls, 0)
+        self.assertEqual(a["windows"][0]["remaining"], 0.60)
+        self.assertEqual(g, {"off": True, "windows": []})
+        written = json.loads(self.cache.read_text())
+        self.assertEqual(set(written), {"agy"})
+        self.assertNotIn("off", self.cache.read_text())
+        self.assertIsNone(agy_task._cached_reading({"at": NOW, "reading": {"off": True, "windows": []}}, NOW))
+
+    def test_switch_absent_and_live_reenable(self):
+        counts = {"agy": 0, "go": 0}
+        def fa():
+            counts["agy"] += 1
+            return reading([win("5h", 0.10, iso(NOW + 3600))])
+        def fg():
+            counts["go"] += 1
+            return reading([win("rolling", 0.80, iso(NOW + 3600))])
+        a, g = agy_task.lane_readings(NOW, fetch_agy=fa, fetch_go=fg)
+        self.assertEqual(counts, {"agy": 1, "go": 1})
+        self.assertEqual(set(json.loads(self.cache.read_text())), {"agy", "opencode"})
+        lane, _ = agy_task.pick_lane(a, g, {"agy": 0, "opencode": 0}, NOW)
+        self.assertEqual(lane, "opencode")
+
+        # Turning off and back on takes effect immediately without TTL delay
+        self._enable_off()
+        _, g_off = agy_task.lane_readings(NOW + 10, fetch_agy=fa, fetch_go=fg)
+        self.assertEqual(g_off, {"off": True, "windows": []})
+        self.assertEqual(counts, {"agy": 1, "go": 1})
+        self.switch.unlink()
+        _, g_on = agy_task.lane_readings(NOW + 20, fetch_agy=fa, fetch_go=fg)
+        self.assertEqual(counts, {"agy": 1, "go": 2})
+        self.assertEqual(g_on["windows"][0]["remaining"], 0.80)
 
 
 if __name__ == "__main__":
