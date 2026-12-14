@@ -440,6 +440,9 @@ async function main(): Promise<void> {
     hookBase: () => `http://${hookHost}:${PORT}`,
     commandCacheFile: commandCacheFilePath(),
   });
+  /** GET /api/runtimes answer: PATH scan cached 60 s, opencode-off switch live on every call. */
+  const runtimesStatus = createRuntimesStatus();
+
   // A Claude page session refused by the plan limit falls back to a free lane
   // (agy or opencode) with a handoff prompt; the notifier sends the one push.
   sdk.setOnLimit(
@@ -641,9 +644,6 @@ async function main(): Promise<void> {
   };
   const mergedSessions = (): SessionSummary[] =>
     [...sdk.list(), ...watcher.list()].sort((a, b) => b.updatedAt - a.updatedAt);
-
-  /** GET /api/runtimes answer: PATH scan cached 60 s, opencode-off switch live on every call. */
-  const runtimesStatus = createRuntimesStatus();
 
   /** Max agy hook body: the plugin posts one tool call, never a transcript. */
   const HOOK_BODY_MAX = 64 * 1024;
