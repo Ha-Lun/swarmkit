@@ -116,10 +116,14 @@ export function useStartForm(
     };
   }, [backend, guard]);
 
-  // If the restored (or selected) runtime turns out to be unavailable, reset to Claude.
+  // If the restored (or selected) runtime turns out to be unavailable, reset to Claude for
+  // this page only: the saved preference stays, so it returns once OpenCode is back on.
   useEffect(() => {
     const next = resolveAvailableRuntime(runtime, availability);
-    if (next !== runtime) setRuntime(next);
+    if (next !== runtime) {
+      setRuntimeInner(next);
+      setModel(SETUP_MODEL[next]);
+    }
   }, [availability, runtime]);
 
   // Default folder: last used (localStorage), else first recent, else home (empty = home).

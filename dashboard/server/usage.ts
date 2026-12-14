@@ -975,7 +975,8 @@ export async function getUsage(opts: UsageOptions = {}): Promise<UsageReport> {
           ...(go.error ? { limitsError: go.error } : {}),
         })),
   ]);
-  return { claude, opencode, agy };
+  // The switch may flip while the collectors run: never hand out OpenCode data once it is off.
+  return { claude, opencode: opencodeOff() ? opencodeOffUsage() : opencode, agy };
 }
 
 /**
@@ -1004,7 +1005,7 @@ export async function getLaneLimits(
     ? { available: true, asOf, windows: [], limits: agyLimits.limits }
     : { available: false, asOf: null, error: agyLimits.error ?? AGY_LIMITS_UNAVAILABLE_MSG, windows: [] };
   const opencode: OpencodeUsage =
-    go === null
+    go === null || opencodeOff()
       ? opencodeOffUsage()
       : go.limits
         ? { available: true, asOf, windows: [], limits: go.limits }

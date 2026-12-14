@@ -217,7 +217,7 @@ export function createLimitHandler(deps: LimitHandlerDeps): (
         const limits = await deps.getLaneLimits();
         const rt = deps.runtimesStatus();
         isOpencodeOff = Boolean(rt.opencodeOff || deps.opencodeOff?.());
-        lane = pickLane(limits, rt);
+        lane = pickLane(limits, isOpencodeOff ? { ...rt, opencode: false, opencodeOff: true } : rt);
       } catch {
         lane = null;
       }

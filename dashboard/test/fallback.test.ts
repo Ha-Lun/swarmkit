@@ -369,6 +369,22 @@ describe('createLimitHandler', () => {
     expect(resolved).toEqual([{ id: 'old', fallback: { sessionId: 'new-id', runtime: 'opencode' } }]);
   });
 
+  it('never picks opencode when the switch flips on after runtimesStatus was read', async () => {
+    const { sdk, started } = fakeSdk(handoffSession());
+    const handler = createLimitHandler({
+      sdk,
+      getLaneLimits: async () => ({
+        agy: agyPart(agyLimits([99])),
+        opencode: opencodePart(goLimits([5])),
+      }),
+      runtimesStatus: () => runtimes(true, true),
+      opencodeOff: () => true,
+      notifyLimit: () => {},
+    });
+    await handler('old', limitInfo);
+    expect(started).toHaveLength(0);
+  });
+
   it('passes opencodeOff from runtimesStatus into the handoff prompt', async () => {
     const { sdk, started } = fakeSdk(handoffSession());
     const handler = createLimitHandler({
