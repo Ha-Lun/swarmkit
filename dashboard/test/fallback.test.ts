@@ -1,6 +1,6 @@
 // Plan-limit fallback: lane picking, handoff prompt, limit handler, lane limits,
 // and rejected rate_limit_event recording.
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -254,6 +254,15 @@ describe('buildHandoff', () => {
       'First run `git status`, `git diff` and `git log -5` in the cwd; do not redo finished steps; finish the task. In Antigravity, implementation goes to `opencode-task` workers (SWARMKIT_AGY_LEAD=1 is set); in OpenCode, to your own subagents.',
     );
   });
+
+  it('tells Antigravity to do the implementation itself when opencodeOff is true', () => {
+    const prompt = buildHandoff(handoffSession(), { window: 'five_hour', resetsAt: null }, { opencodeOff: true });
+    expect(prompt).toContain(
+      'First run `git status`, `git diff` and `git log -5` in the cwd; do not redo finished steps; finish the task. In Antigravity, the lead does the implementation itself (no workers).',
+    );
+    expect(prompt).not.toContain('opencode-task');
+    expect(prompt).not.toContain('SWARMKIT_AGY_LEAD');
+  });
 });
 
 function fakeSdk(detail: (HandoffSession & {
@@ -358,6 +367,24 @@ describe('createLimitHandler', () => {
     await handler('old', limitInfo);
     expect(started[0]!.runtime).toBe('opencode');
     expect(resolved).toEqual([{ id: 'old', fallback: { sessionId: 'new-id', runtime: 'opencode' } }]);
+  });
+
+  it('passes opencodeOff from runtimesStatus into the handoff prompt', async () => {
+    const { sdk, started } = fakeSdk(handoffSession());
+    const handler = createLimitHandler({
+      sdk,
+      getLaneLimits: async () => ({
+        agy: agyPart(agyLimits([10])),
+        opencode: { available: false, off: true, asOf: null, windows: [] },
+      }),
+      runtimesStatus: () => ({ claude: true, opencode: false, agy: true, opencodeOff: true }),
+      notifyLimit: () => {},
+    });
+    await handler('old', limitInfo);
+    expect(started).toHaveLength(1);
+    expect(started[0]!.runtime).toBe('agy');
+    expect(started[0]!.prompt).toContain('the lead does the implementation itself (no workers)');
+    expect(started[0]!.prompt).not.toContain('opencode-task');
   });
 
   it('records a null fallback when no lane is free', async () => {
@@ -531,7 +558,9 @@ describe('createLimitHandler', () => {
 
 describe('lane limits', () => {
   const realXdg = process.env.XDG_DATA_HOME;
+  const realConfigXdg = process.env.XDG_CONFIG_HOME;
   let emptyXdg = '';
+  let cfgXdg = '';
 
   const noProbe = () => {
     throw new Error('no probe in this test');
@@ -540,13 +569,19 @@ describe('lane limits', () => {
   afterEach(async () => {
     if (realXdg === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = realXdg;
+    if (realConfigXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = realConfigXdg;
     if (emptyXdg) await rm(emptyXdg, { recursive: true, force: true });
+    if (cfgXdg) await rm(cfgXdg, { recursive: true, force: true });
     emptyXdg = '';
+    cfgXdg = '';
   });
 
   it('returns only the limits: no claude probe, no opencode stats, no agy scan', async () => {
     emptyXdg = await mkdtemp(join(tmpdir(), 'lane-limits-xdg-'));
+    cfgXdg = await mkdtemp(join(tmpdir(), 'lane-limits-cfg-'));
     process.env.XDG_DATA_HOME = emptyXdg;
+    process.env.XDG_CONFIG_HOME = cfgXdg;
     const calls: string[] = [];
     let probes = 0;
     const exec: UsageExec = async (file, args) => {
@@ -587,6 +622,59 @@ describe('lane limits', () => {
     expect(lanes.opencode.limits).toBeUndefined();
     expect(lanes.opencode.limitsError).toBe('opencode not signed in');
     expect(lanes.opencode.windows).toEqual([]);
+  });
+
+  it('omits opencode limits when opencode-off is set so pickLane picks agy or null', async () => {
+    emptyXdg = await mkdtemp(join(tmpdir(), 'lane-limits-off-data-'));
+    cfgXdg = await mkdtemp(join(tmpdir(), 'lane-limits-off-cfg-'));
+    process.env.XDG_DATA_HOME = emptyXdg;
+    process.env.XDG_CONFIG_HOME = cfgXdg;
+    await mkdir(join(emptyXdg, 'opencode'), { recursive: true });
+    await writeFile(join(emptyXdg, 'opencode', 'auth.json'), JSON.stringify({ 'opencode-go': { type: 'api', key: 'sk-test' } }));
+    await mkdir(join(cfgXdg, 'swarmkit'), { recursive: true });
+    await writeFile(join(cfgXdg, 'swarmkit', 'opencode-off'), '');
+
+    let fetchCalls = 0;
+    const mockFetch = (async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({ usage: { rolling: { status: 'ok', percent: 1, resetsAt: null } } }),
+        { status: 200 },
+      );
+    }) as typeof globalThis.fetch;
+
+    const lanesFreeAgy = await getLaneLimits({
+      execFile: async (file) => {
+        if (file === 'agy') {
+          return JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              data: {
+                groups: [
+                  {
+                    name: 'Gemini Models',
+                    buckets: [{ window: '5h', remaining_fraction: 0.7, reset_time: '2026-11-01T00:00:00.000Z' }],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        throw Object.assign(new Error(`spawn ${file} ENOENT`), { code: 'ENOENT' });
+      },
+      fetch: mockFetch,
+      queryFactory: noProbe,
+      state: createUsageState(),
+      taskDir: join(tmpdir(), 'no-such-lane-dir'),
+    });
+
+    expect(fetchCalls).toBe(0);
+    expect(lanesFreeAgy.opencode).toEqual({ available: false, off: true, asOf: null, windows: [] });
+    expect(lanesFreeAgy.opencode.limits).toBeUndefined();
+    expect(pickLane(lanesFreeAgy, { claude: true, opencode: false, agy: true, opencodeOff: true })).toBe('agy');
+    // Even if agy is disabled/full, fallback never picks opencode when off.
+    expect(pickLane(lanesFreeAgy, { claude: true, opencode: false, agy: false, opencodeOff: true })).toBeNull();
+    expect(pickLane({ agy: agyPart(agyLimits([99])), opencode: lanesFreeAgy.opencode }, runtimes(true, true))).toBeNull();
   });
 });
 

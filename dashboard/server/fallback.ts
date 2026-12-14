@@ -108,7 +108,11 @@ function latestTodos(nodes: AgentNode[]): Array<{ content: string; status: strin
  * continue-the-task instruction, and the plan-approval sentence when relevant.
  * Only parsed todos carry tool data over; no file contents.
  */
-export function buildHandoff(session: HandoffSession, info: LimitInfo): string {
+export function buildHandoff(
+  session: HandoffSession,
+  info: LimitInfo,
+  opts?: { opencodeOff?: boolean },
+): string {
   const root = rootOf(session);
   const resets = info.resetsAt ? new Date(info.resetsAt).toLocaleString() : 'unknown';
   const lines: string[] = [];
@@ -144,7 +148,9 @@ export function buildHandoff(session: HandoffSession, info: LimitInfo): string {
   }
 
   lines.push(
-    'First run `git status`, `git diff` and `git log -5` in the cwd; do not redo finished steps; finish the task. In Antigravity, implementation goes to `opencode-task` workers (SWARMKIT_AGY_LEAD=1 is set); in OpenCode, to your own subagents.',
+    opts?.opencodeOff
+      ? 'First run `git status`, `git diff` and `git log -5` in the cwd; do not redo finished steps; finish the task. In Antigravity, the lead does the implementation itself (no workers).'
+      : 'First run `git status`, `git diff` and `git log -5` in the cwd; do not redo finished steps; finish the task. In Antigravity, implementation goes to `opencode-task` workers (SWARMKIT_AGY_LEAD=1 is set); in OpenCode, to your own subagents.',
   );
   if (session.permissionMode === 'plan') {
     lines.push('The plan was not approved yet: present it and ask for approval before changing files.');
@@ -175,6 +181,7 @@ export interface LimitHandlerDeps {
   /** Fast lane limits (agy + opencode limits only); injectable for tests. */
   getLaneLimits: () => Promise<LaneReport>;
   runtimesStatus: () => RuntimesResponse;
+  opencodeOff?: () => boolean;
   notifyLimit: (args: {
     oldId: string;
     title: string;
@@ -205,8 +212,12 @@ export function createLimitHandler(deps: LimitHandlerDeps): (
     inFlight.add(sessionId);
     try {
       let lane: FallbackLane | null = null;
+      let isOpencodeOff = false;
       try {
-        lane = pickLane(await deps.getLaneLimits(), deps.runtimesStatus());
+        const limits = await deps.getLaneLimits();
+        const rt = deps.runtimesStatus();
+        isOpencodeOff = Boolean(rt.opencodeOff || deps.opencodeOff?.());
+        lane = pickLane(limits, rt);
       } catch {
         lane = null;
       }
@@ -227,6 +238,7 @@ export function createLimitHandler(deps: LimitHandlerDeps): (
         buildHandoff(
           { id: current.id, title: current.title, cwd: current.cwd, nodes: current.nodes, ...(permissionMode ? { permissionMode } : {}) },
           info,
+          { opencodeOff: isOpencodeOff },
         ),
       );
       let newId: string;

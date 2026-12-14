@@ -325,7 +325,7 @@ export function UsagePanel({
       </p>
       <div className="usage-grid">
         <ClaudeCard claude={report.claude} />
-        <OpenCodeCard oc={report.opencode} />
+        {!report.opencode.off && <OpenCodeCard oc={report.opencode} />}
         <AgyCard a={report.agy} days={agyDays} onDays={setAgyDays} />
       </div>
       <div className="usage-foot">

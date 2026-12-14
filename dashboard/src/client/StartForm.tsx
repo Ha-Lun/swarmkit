@@ -25,6 +25,25 @@ const SETUP_DESC: Record<Runtime, string> = {
   opencode: 'OpenCode lead, Antigravity worker',
   agy: 'Antigravity lead (Hydrogen), OpenCode workers',
 };
+
+/** Derives the setup description, dropping the OpenCode workers mention when OpenCode is off. */
+export function setupDesc(r: Runtime, opencodeOff: boolean): string {
+  const base = SETUP_DESC[r];
+  if (!opencodeOff) return base;
+  return base.replace('OpenCode + ', '').replace(', OpenCode workers', '');
+}
+
+/** Tooltip for a setup button: explains when OpenCode is off rather than missing from PATH. */
+export function optionTitle(r: Runtime, ok: boolean, availability: RuntimesResponse | null): string {
+  if (ok) return SETUP_LABEL[r];
+  if (r === 'opencode' && availability?.opencodeOff) return 'OpenCode is off';
+  return `${r} not found on PATH`;
+}
+
+/** Falls back to 'claude' once runtimes load and the selected setup is unavailable. */
+export function resolveAvailableRuntime(current: Runtime, availability: RuntimesResponse | null): Runtime {
+  return current !== 'claude' && availability && availability[current] === false ? 'claude' : current;
+}
 /** Model a setup starts with; Claude has none (the server's triage picks it). */
 const SETUP_MODEL: Record<Runtime, string> = {
   claude: '',
@@ -96,6 +115,12 @@ export function useStartForm(
       alive = false;
     };
   }, [backend, guard]);
+
+  // If the restored (or selected) runtime turns out to be unavailable, reset to Claude.
+  useEffect(() => {
+    const next = resolveAvailableRuntime(runtime, availability);
+    if (next !== runtime) setRuntime(next);
+  }, [availability, runtime]);
 
   // Default folder: last used (localStorage), else first recent, else home (empty = home).
   useEffect(() => {
@@ -214,7 +239,7 @@ export function AgentModelFields({
               className={runtime === r ? 'is-active' : undefined}
               disabled={!ok}
               aria-label={SETUP_LABEL[r]}
-              title={ok ? SETUP_LABEL[r] : `${r} not found on PATH`}
+              title={optionTitle(r, ok, availability)}
               onClick={() => onRuntime(r)}
             >
               {SETUP_SHORT[r]}
@@ -222,7 +247,7 @@ export function AgentModelFields({
           );
         })}
       </div>
-      <p className="muted setup-desc">{SETUP_DESC[runtime]}</p>
+      <p className="muted setup-desc">{setupDesc(runtime, Boolean(availability?.opencodeOff))}</p>
     </div>
   );
   const agentField = (
@@ -363,12 +388,12 @@ export function SetupPopover({ runtime, availability, model, onRuntime, onModel 
                   className="setup-opt"
                   aria-pressed={runtime === r}
                   disabled={!ok}
-                  title={ok ? SETUP_LABEL[r] : `${r} not found on PATH`}
+                  title={optionTitle(r, ok, availability)}
                   onClick={() => onRuntime(r)}
                 >
                   <span className="setup-opt-mark" aria-hidden="true">{runtime === r ? '●' : '○'}</span>
                   <span className="setup-opt-name">{r}</span>
-                  <span className="setup-opt-desc">{SETUP_DESC[r]}</span>
+                  <span className="setup-opt-desc">{setupDesc(r, Boolean(availability?.opencodeOff))}</span>
                 </button>
               );
             })}

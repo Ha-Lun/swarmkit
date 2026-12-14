@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { readFile, stat } from 'node:fs/promises';
-import { accessSync, constants as fsConstants, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -53,6 +53,7 @@ import {
 import { resolveDirInHome } from './paths.ts';
 import { staticPolicy } from './static.ts';
 import { abortUsageProbe, getLaneLimits, getUsage } from './usage.ts';
+import { opencodeOff } from './opencodeoff.ts';
 import { freshTranscriptMtimeMs, holderMessage, liveHolder } from './livesessions.ts';
 import { TranscriptWatcher } from './watch/transcripts.ts';
 import { createRemoteControls } from './remotecontrol.ts';
@@ -159,6 +160,156 @@ async function validateSessionBody(body: unknown): Promise<StartSessionBody> {
   if (images) start.images = images;
   if (files) start.files = files;
   return start;
+}
+
+function commandOnPath(cmd: string): boolean {
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue;
+    const full = path.join(dir, cmd);
+    try {
+      accessSync(full, fsConstants.X_OK);
+      if (statSync(full).isFile()) return true;
+    } catch {
+      // Not here; keep looking.
+    }
+  }
+  return false;
+}
+
+/** GET /api/runtimes answer: caches only the PATH scan for 60 s, applies opencode-off live on every call. */
+export function createRuntimesStatus(opts?: {
+  onPath?: (cmd: string) => boolean;
+  now?: () => number;
+  isOpencodeOff?: () => boolean;
+}): () => RuntimesResponse {
+  let pathCache: { at: number; opencode: boolean; agy: boolean } | null = null;
+  const onPath = opts?.onPath ?? commandOnPath;
+  const nowFn = opts?.now ?? Date.now;
+  const offFn = opts?.isOpencodeOff ?? opencodeOff;
+  return () => {
+    const now = nowFn();
+    if (!pathCache || now - pathCache.at >= 60_000) {
+      pathCache = { at: now, opencode: onPath('opencode'), agy: onPath('agy') };
+    }
+    const off = offFn();
+    return {
+      claude: true,
+      opencode: pathCache.opencode && !off,
+      agy: pathCache.agy,
+      ...(off ? { opencodeOff: true } : {}),
+    };
+  };
+}
+
+/** POST /api/sessions handler: validates body, blocks opencode when off, triages Claude, and starts the session. */
+export async function handleStartSession(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: {
+    sdk: Pick<SdkSessions, 'start'>;
+    triageStart?: (body: StartSessionBody, opts?: { signal?: AbortSignal }) => Promise<StartSessionBody>;
+  },
+): Promise<void> {
+  let body = await validateSessionBody(await readJson(req, MAX_IMAGE_BODY));
+  if (body.runtime === 'opencode' && opencodeOff()) {
+    return sendJson(res, 409, { error: 'OpenCode is off' });
+  }
+  const ac = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) ac.abort();
+  };
+  res.on('close', onClose);
+  try {
+    body = await (deps.triageStart ?? triageStartBody)(body, { signal: ac.signal });
+  } finally {
+    res.off('close', onClose);
+  }
+  if (ac.signal.aborted) return;
+  return sendJson(res, 201, { sessionId: deps.sdk.start(body) });
+}
+
+/** POST /api/sessions/:id/resume handler: blocks opencode when off, validates, and resumes page or terminal session. */
+export async function handleResumeSession(
+  req: IncomingMessage,
+  res: ServerResponse,
+  id: string,
+  deps: {
+    sdk: Pick<SdkSessions, 'runtimeOf' | 'owns' | 'fileInfo' | 'resume'>;
+    watcher: Pick<TranscriptWatcher, 'fileInfo' | 'get'>;
+    mergedSessions: () => SessionSummary[];
+  },
+): Promise<void> {
+  const raw = requireObject(await readJson(req, MAX_IMAGE_BODY));
+  const runtime = deps.sdk.runtimeOf(id) ?? 'claude';
+  if (runtime === 'opencode' && opencodeOff()) {
+    return sendJson(res, 409, { error: 'OpenCode is off' });
+  }
+  let body: ResumeSessionBody;
+  try {
+    const images = validImages(raw.images);
+    const files = validFiles(raw.files);
+    validAttachmentTotals(images, files);
+    const text = validMessageText(raw.text, images, files);
+    const model = validRuntimeModel(runtime, raw.model);
+    const effort = validRuntimeEffort(runtime, raw.effort);
+    if (raw.fork !== undefined && typeof raw.fork !== 'boolean') {
+      throw new ValidationError('fork must be a boolean');
+    }
+    if (raw.fork === true && (images || files)) {
+      throw new ValidationError('a fork cannot carry attachments');
+    }
+    body = { text };
+    if (raw.fork === true) body.fork = true;
+    if (images) body.images = images;
+    if (files) body.files = files;
+    if (model !== undefined) body.model = model;
+    if (effort !== undefined) body.effort = effort;
+  } catch (err) {
+    if (err instanceof ValidationError) return sendJson(res, 400, { error: err.message });
+    throw err;
+  }
+  // Ended sessions the list marks as not resumable (no completed turn, transcript or folder gone) are view only.
+  const listed = deps.mergedSessions().find(s => s.id === id);
+  if (listed && !listed.resumable && ['done', 'error', 'stopped'].includes(listed.status)) {
+    return sendJson(res, 409, { error: 'This session is view only and cannot be continued' });
+  }
+  let info: { cwd: string; transcriptMtimeMs?: number; nodes?: AgentNode[]; title?: string };
+  if (deps.sdk.owns(id)) {
+    const file = deps.sdk.fileInfo(id)!;
+    info = { cwd: file.cwd };
+    // Page sessions are ours, but a leftover heartbeat from a non-dashboard process
+    // means the id is still held: sdk.resume() refuses that restart with the same 409.
+  } else {
+    const file = deps.watcher.fileInfo(id);
+    if (!file) return sendJson(res, 404, { error: 'session not found' });
+    // A terminal claude still holding this session id must not be forked: refuse
+    // before anything else moves (the cached-mtime check below can be stale).
+    // A fork (`fork: true`) continues as a copy under a new id instead: the holder
+    // may stay, the source transcript is never touched.
+    const holder = await liveHolder(id);
+    if (holder && !body.fork) return sendJson(res, 409, { error: holderMessage(holder.pid) });
+    // Rebuild the tree from the watcher's current parse so the continued session keeps
+    // its nodes; unknown cwd constellations fall back to the defaults inside resume().
+    const detail = await deps.watcher.get(id);
+    // A fresh stat of the transcript beats the watcher's cached mtime (up to one scan
+    // interval (2 s) stale, enough to miss a live terminal). Unstatable path: cached.
+    const freshMtime = await freshTranscriptMtimeMs(id, file.cwd);
+    info = {
+      cwd: file.cwd,
+      transcriptMtimeMs: freshMtime ?? file.mtimeMs,
+      nodes: detail?.nodes ?? [],
+      title: detail?.title,
+    };
+  }
+  try {
+    const sessionId = await deps.sdk.resume(id, body, info);
+    return sendJson(res, 200, { sessionId });
+  } catch (err) {
+    if (err instanceof SessionError) {
+      return sendJson(res, err.status, { error: err.message });
+    }
+    throw err;
+  }
 }
 
 function validateMessageBody(body: unknown): SendMessageBody {
@@ -296,6 +447,7 @@ async function main(): Promise<void> {
       sdk,
       getLaneLimits,
       runtimesStatus,
+      opencodeOff,
       notifyLimit: args => notifier.notifyLimit({ ...args, title: redactAll(args.title) }),
     }),
   );
@@ -330,74 +482,7 @@ async function main(): Promise<void> {
 
   /** POST /api/sessions/:id/resume: continue a page-owned or terminal session with a new message. */
   async function resumeSession(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> {
-    const raw = requireObject(await readJson(req, MAX_IMAGE_BODY));
-    let body: ResumeSessionBody;
-    try {
-      const runtime = sdk.runtimeOf(id) ?? 'claude';
-      const images = validImages(raw.images);
-      const files = validFiles(raw.files);
-      validAttachmentTotals(images, files);
-      const text = validMessageText(raw.text, images, files);
-      const model = validRuntimeModel(runtime, raw.model);
-      const effort = validRuntimeEffort(runtime, raw.effort);
-      if (raw.fork !== undefined && typeof raw.fork !== 'boolean') {
-        throw new ValidationError('fork must be a boolean');
-      }
-      if (raw.fork === true && (images || files)) {
-        throw new ValidationError('a fork cannot carry attachments');
-      }
-      body = { text };
-      if (raw.fork === true) body.fork = true;
-      if (images) body.images = images;
-      if (files) body.files = files;
-      if (model !== undefined) body.model = model;
-      if (effort !== undefined) body.effort = effort;
-    } catch (err) {
-      if (err instanceof ValidationError) return sendJson(res, 400, { error: err.message });
-      throw err;
-    }
-    // Ended sessions the list marks as not resumable (no completed turn, transcript or folder gone) are view only.
-    const listed = mergedSessions().find(s => s.id === id);
-    if (listed && !listed.resumable && ['done', 'error', 'stopped'].includes(listed.status)) {
-      return sendJson(res, 409, { error: 'This session is view only and cannot be continued' });
-    }
-    let info: { cwd: string; transcriptMtimeMs?: number; nodes?: AgentNode[]; title?: string };
-    if (sdk.owns(id)) {
-      const file = sdk.fileInfo(id)!;
-      info = { cwd: file.cwd };
-      // Page sessions are ours, but a leftover heartbeat from a non-dashboard process
-      // means the id is still held: sdk.resume() refuses that restart with the same 409.
-    } else {
-      const file = watcher.fileInfo(id);
-      if (!file) return sendJson(res, 404, { error: 'session not found' });
-      // A terminal claude still holding this session id must not be forked: refuse
-      // before anything else moves (the cached-mtime check below can be stale).
-      // A fork (`fork: true`) continues as a copy under a new id instead: the holder
-      // may stay, the source transcript is never touched.
-      const holder = await liveHolder(id);
-      if (holder && !body.fork) return sendJson(res, 409, { error: holderMessage(holder.pid) });
-      // Rebuild the tree from the watcher's current parse so the continued session keeps
-      // its nodes; unknown cwd constellations fall back to the defaults inside resume().
-      const detail = await watcher.get(id);
-      // A fresh stat of the transcript beats the watcher's cached mtime (up to one scan
-      // interval (2 s) stale, enough to miss a live terminal). Unstatable path: cached.
-      const freshMtime = await freshTranscriptMtimeMs(id, file.cwd);
-      info = {
-        cwd: file.cwd,
-        transcriptMtimeMs: freshMtime ?? file.mtimeMs,
-        nodes: detail?.nodes ?? [],
-        title: detail?.title,
-      };
-    }
-    try {
-      const sessionId = await sdk.resume(id, body, info);
-      return sendJson(res, 200, { sessionId });
-    } catch (err) {
-      if (err instanceof SessionError) {
-        return sendJson(res, err.status, { error: err.message });
-      }
-      throw err;
-    }
+    return handleResumeSession(req, res, id, { sdk, watcher, mergedSessions });
   }
 
   /** POST /api/sessions/:id/terminal-message: paste a message into the session's tmux pane. */
@@ -557,28 +642,8 @@ async function main(): Promise<void> {
   const mergedSessions = (): SessionSummary[] =>
     [...sdk.list(), ...watcher.list()].sort((a, b) => b.updatedAt - a.updatedAt);
 
-  /** GET /api/runtimes answer, cached for a minute (PATH rarely changes under us). */
-  let runtimesCache: { at: number; value: RuntimesResponse } | null = null;
-  function runtimesStatus(): RuntimesResponse {
-    const now = Date.now();
-    if (runtimesCache && now - runtimesCache.at < 60_000) return runtimesCache.value;
-    const onPath = (cmd: string): boolean => {
-      for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-        if (!dir) continue;
-        const full = path.join(dir, cmd);
-        try {
-          accessSync(full, fsConstants.X_OK);
-          if (statSync(full).isFile()) return true;
-        } catch {
-          // Not here; keep looking.
-        }
-      }
-      return false;
-    };
-    const value: RuntimesResponse = { claude: true, opencode: onPath('opencode'), agy: onPath('agy') };
-    runtimesCache = { at: now, value };
-    return value;
-  }
+  /** GET /api/runtimes answer: PATH scan cached 60 s, opencode-off switch live on every call. */
+  const runtimesStatus = createRuntimesStatus();
 
   /** Max agy hook body: the plugin posts one tool call, never a transcript. */
   const HOOK_BODY_MAX = 64 * 1024;
@@ -810,21 +875,7 @@ async function main(): Promise<void> {
 
     if (url.pathname === '/api/sessions') {
       if (method === 'GET') return sendJson(res, 200, redactAll(mergedSessions()));
-      if (method === 'POST') {
-        let body = await validateSessionBody(await readJson(req, MAX_IMAGE_BODY));
-        const ac = new AbortController();
-        const onClose = () => {
-          if (!res.writableEnded) ac.abort();
-        };
-        res.on('close', onClose);
-        try {
-          body = await triageStartBody(body, { signal: ac.signal });
-        } finally {
-          res.off('close', onClose);
-        }
-        if (ac.signal.aborted) return;
-        return sendJson(res, 201, { sessionId: sdk.start(body) });
-      }
+      if (method === 'POST') return handleStartSession(req, res, { sdk });
       return sendJson(res, 405, { error: 'method not allowed' });
     }
 
@@ -1147,7 +1198,19 @@ async function main(): Promise<void> {
   });
 }
 
-main().catch(err => {
-  console.error('SwarmKit failed to start:', err);
-  process.exit(1);
-});
+const isMain = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(path.resolve(entry)) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  main().catch(err => {
+    console.error('SwarmKit failed to start:', err);
+    process.exit(1);
+  });
+}

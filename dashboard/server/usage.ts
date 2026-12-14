@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 import type { Options, Query, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { parseObject } from './fsutil.ts';
+import { opencodeOff } from './opencodeoff.ts';
 import type { GoLimit, UsageLimit, UsageReport, UsageSource, UsageWindow } from '../src/shared/types.ts';
 
 type ClaudeUsage = UsageReport['claude'];
@@ -947,6 +948,10 @@ async function collectAgy(o: UsageOptions): Promise<AgyUsage> {
 
 // --- assembly -----------------------------------------------------------
 
+function opencodeOffUsage(): OpencodeUsage {
+  return { available: false, off: true, asOf: null, windows: [] };
+}
+
 export async function getUsage(opts: UsageOptions = {}): Promise<UsageReport> {
   const execFile: UsageExec =
     opts.execFile ??
@@ -957,14 +962,19 @@ export async function getUsage(opts: UsageOptions = {}): Promise<UsageReport> {
     // Production default: the SDK's own query factory (tests inject a fake).
     queryFactory: opts.queryFactory ?? query,
   };
+  const off = opencodeOff();
   // Each collector catches everything itself (its try/catch returns a fallback), so none rejects.
-  const [claude, opencodeStats, agy, go] = await Promise.all([collectClaude(o), collectOpencode(o), collectAgy(o), collectGoLimits(o)]);
-  // Go plan limits are independent of the stats windows: a failure here only sets limitsError.
-  const opencode: OpencodeUsage = {
-    ...opencodeStats,
-    ...(go.limits ? { limits: go.limits } : {}),
-    ...(go.error ? { limitsError: go.error } : {}),
-  };
+  const [claude, agy, opencode] = await Promise.all([
+    collectClaude(o),
+    collectAgy(o),
+    off
+      ? Promise.resolve(opencodeOffUsage())
+      : Promise.all([collectOpencode(o), collectGoLimits(o)]).then(([opencodeStats, go]) => ({
+          ...opencodeStats,
+          ...(go.limits ? { limits: go.limits } : {}),
+          ...(go.error ? { limitsError: go.error } : {}),
+        })),
+  ]);
   return { claude, opencode, agy };
 }
 
@@ -984,13 +994,20 @@ export async function getLaneLimits(
     execFile,
     queryFactory: opts.queryFactory ?? query,
   };
-  const [agyLimits, go] = await Promise.all([collectAgyLimits(o), collectGoLimits(o)]);
+  const off = opencodeOff();
+  const [agyLimits, go] = await Promise.all([
+    collectAgyLimits(o),
+    off ? Promise.resolve(null) : collectGoLimits(o),
+  ]);
   const asOf = new Date(nowMs(o)).toISOString();
   const agy: AgyUsage = agyLimits.limits
     ? { available: true, asOf, windows: [], limits: agyLimits.limits }
     : { available: false, asOf: null, error: agyLimits.error ?? AGY_LIMITS_UNAVAILABLE_MSG, windows: [] };
-  const opencode: OpencodeUsage = go.limits
-    ? { available: true, asOf, windows: [], limits: go.limits }
-    : { available: false, asOf: null, error: go.error, windows: [], limitsError: go.error };
+  const opencode: OpencodeUsage =
+    go === null
+      ? opencodeOffUsage()
+      : go.limits
+        ? { available: true, asOf, windows: [], limits: go.limits }
+        : { available: false, asOf: null, error: go.error, windows: [], limitsError: go.error };
   return { agy, opencode };
 }
