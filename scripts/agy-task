@@ -1291,10 +1291,12 @@ def _fetch_all(need):
 def lane_readings(now, fetch_agy=agy_reading, fetch_go=go_reading):
     env = os.environ.get("SWARMKIT_LANE_CACHE", "")
     cache = Path(env) if env and os.path.isabs(env) else Path.home() / ".swarmkit-lane.json"
-    oc_off = opencode_off()
-    fetchers = {"agy": fetch_agy} if oc_off else {"agy": fetch_agy, "opencode": fetch_go}
+    # The switch is re-read after every wait (lock, fetch): a flip mid-call must never hand out opencode.
+    def fetchers_now():
+        return {"agy": fetch_agy} if opencode_off() else {"agy": fetch_agy, "opencode": fetch_go}
     def go_or_off(r):
-        return {"off": True, "windows": []} if oc_off else r["opencode"]
+        return {"off": True, "windows": []} if opencode_off() or "opencode" not in r else r["opencode"]
+    fetchers = fetchers_now()
     try:
         lock_fd = os.open(f"{cache}.lock", os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
                           | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
@@ -1317,8 +1319,9 @@ def lane_readings(now, fetch_agy=agy_reading, fetch_go=go_reading):
             except BlockingIOError:
                 if time.monotonic() > deadline:
                     busy = {"fail": "transient", "error": "lane cache lock busy", "windows": []}
-                    return busy, ({"off": True, "windows": []} if oc_off else dict(busy))
+                    return busy, go_or_off({"opencode": dict(busy)})
                 time.sleep(0.5)
+        fetchers = fetchers_now()
         try:
             raw = json.loads(_read_own_file(cache))
             data = raw if isinstance(raw, dict) else {}
@@ -2251,6 +2254,9 @@ def main():
     queued = False
     while True:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if PROG == "opencode-task" and opencode_off():  # switched off while this start waited for a slot
+            print(f"{PROG}: OpenCode is off; use agy-task. Remove {opencode_off_file()} to turn it back on.", file=sys.stderr)
+            sys.exit(2)
         running = sum(running_by_lane().values())
         if running < cap:
             break

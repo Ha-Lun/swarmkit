@@ -849,6 +849,7 @@ refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to tu
 refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to turn it back on." "${CLEAN[@]}" "$TASK" resume off1 "p"
 refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to turn it back on." "${CLEAN[@]}" CLAUDECODE=1 "$TASK" start off1 "p"
 refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to turn it back on." "${CLEAN[@]}" OPENCODE=1 "$TASK" start off1 "p"
+refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to turn it back on." "${CLEAN[@]}" SWARMKIT_ALLOW_WORKERS=1 "$TASK" start off1 "p"
 refused "opencode-task: OpenCode is off and agy-task is not available here; do the work yourself. Remove $OC_OFF_FILE to turn it back on." \
   "${CLEAN[@]}" SWARMKIT_AGY_LEAD=1 "$TASK" start off1 "p"
 refused "opencode-task: OpenCode is off and agy-task is not available here; do the work yourself. Remove $OC_OFF_FILE to turn it back on." \
