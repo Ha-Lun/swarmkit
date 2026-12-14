@@ -997,7 +997,8 @@ class OpencodeOffTests(_TempXdgConfig):
         self.assertEqual(counts, {"agy": 1, "go": 1})
         self.switch.unlink()
         _, g_on = agy_task.lane_readings(NOW + 20, fetch_agy=fa, fetch_go=fg)
-        self.assertEqual(counts, {"agy": 1, "go": 2})
+        # back on at once: the Go reading cached before the switch is still fresh, so no refetch
+        self.assertEqual(counts, {"agy": 1, "go": 1})
         self.assertEqual(g_on["windows"][0]["remaining"], 0.80)
 
 
