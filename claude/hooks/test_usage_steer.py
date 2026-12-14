@@ -84,7 +84,9 @@ class HookTest(unittest.TestCase):
         self.srv.body = report(five=30, week=75, agy=10, oc=5)
         text = self.run_hook()
         self.assertIn("75%", text)
-        self.assertIn("Send all implementation", text)
+        self.assertIn("Send all implementation, tests, surveys and second-opinion reviews to workers "
+                      "(the lane `agy-task lane` prints)", text)
+        self.assertNotIn("agy/opencode", text)
         self.assertIn("agy 10%", text)
         self.assertIn("OpenCode 5%", text)
 
@@ -97,6 +99,21 @@ class HookTest(unittest.TestCase):
     def test_both_lanes_full(self):
         self.srv.body = report(five=80, agy=96, oc_limited=True)
         self.assertIn("Both worker lanes", self.run_hook())
+
+    def test_single_lane_full(self):
+        r = report(five=80, agy=96)
+        r["opencode"] = None
+        self.srv.body = r
+        text = self.run_hook()
+        self.assertIn("agy is near its limit: tell the user before starting large work.", text)
+        self.assertNotIn("Both worker lanes", text)
+
+        r2 = report(five=80, oc_limited=True)
+        r2["agy"] = None
+        self.srv.body = r2
+        text2 = self.run_hook()
+        self.assertIn("OpenCode is near its limit: tell the user before starting large work.", text2)
+        self.assertNotIn("Both worker lanes", text2)
 
     def test_fails_open(self):
         for status, body in ((500, report(five=95)), (200, b"not json"), (200, {"claude": None})):

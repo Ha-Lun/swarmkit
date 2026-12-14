@@ -5,6 +5,7 @@ set -euo pipefail
 TASK="$(cd "$(dirname "$0")" && pwd)/opencode-task"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export OPENCODE_TASK_DIR="$T/oc" AGY_TASK_DIR="$T/agy" PATH="$T/bin:$PATH" STUB_ARGS="$T/args" SWARMKIT_AGY_BRAIN_DIR="$T/brain"
+export XDG_CONFIG_HOME="$T/xdg-cfg"
 export SWARMKIT_ALLOW_WORKERS=1
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 mkdir -p "$T/bin"
@@ -841,6 +842,25 @@ refused "$AGY_MSG" "${CLEAN[@]}" SWARMKIT_AGY_LEAD=1 "$AGY_TASK" start cc12 "p"
 "${CLEAN[@]}" SWARMKIT_AGY_LEAD=1 CLAUDECODE=1 SWARMKIT_DASH_HOOK_SECRET=s3cret "$TASK" start cc13 "p" >/dev/null 2>&1 || true
 [ "$(cat "$STUB_ARGS.env")" = "OPENCODE=1" ] || fail "worker env leaks lead vars: $(cat "$STUB_ARGS.env")"
 for s in cc2 cc3 cc5 cc7 cc8 cc9 cc10 cc13; do "$TASK" clean $s --force >/dev/null 2>&1 || true; "$AGY_TASK" clean $s --force >/dev/null 2>&1 || true; done
+# opencode-off switch: blocks opencode-task start/resume first, even with CLAUDECODE unset; list/model/client-repo still work
+OC_OFF_FILE="$XDG_CONFIG_HOME/swarmkit/opencode-off"
+mkdir -p "$XDG_CONFIG_HOME/swarmkit" && : > "$OC_OFF_FILE"
+refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to turn it back on." "${CLEAN[@]}" "$TASK" start off1 "p"
+refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to turn it back on." "${CLEAN[@]}" "$TASK" resume off1 "p"
+refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to turn it back on." "${CLEAN[@]}" CLAUDECODE=1 "$TASK" start off1 "p"
+refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to turn it back on." "${CLEAN[@]}" OPENCODE=1 "$TASK" start off1 "p"
+refused "opencode-task: OpenCode is off; use agy-task. Remove $OC_OFF_FILE to turn it back on." "${CLEAN[@]}" SWARMKIT_ALLOW_WORKERS=1 "$TASK" start off1 "p"
+refused "opencode-task: OpenCode is off and agy-task is not available here; do the work yourself. Remove $OC_OFF_FILE to turn it back on." \
+  "${CLEAN[@]}" SWARMKIT_AGY_LEAD=1 "$TASK" start off1 "p"
+refused "opencode-task: OpenCode is off and agy-task is not available here; do the work yourself. Remove $OC_OFF_FILE to turn it back on." \
+  "${CLEAN[@]}" SWARMKIT_AGY_LEAD=1 "$TASK" resume off1 "p"
+[ ! -e "$OPENCODE_TASK_DIR"/*/off1 ] || fail "opencode-off left a task dir"
+"${CLEAN[@]}" "$TASK" list >/dev/null 2>&1 || fail "opencode-task list refused with opencode-off"
+"$TASK" model >/dev/null 2>&1 || fail "opencode-task model refused with opencode-off"
+"$TASK" client-repo >/dev/null 2>&1 || fail "opencode-task client-repo refused with opencode-off"
+"${CLEAN[@]}" CLAUDECODE=1 "$AGY_TASK" start off_agy "p" >/dev/null 2>&1 || fail "agy-task start failed with opencode-off"
+"$AGY_TASK" clean off_agy --force
+rm -f "$OC_OFF_FILE"
 # model: resolve-only, same rules as start, starts nothing
 export SWARMKIT_OPENCODE_AGENTS_DIR="$T/magents"; mkdir -p "$SWARMKIT_OPENCODE_AGENTS_DIR"
 mkagent() { printf -- "---\n%s---\n" "$2" > "$SWARMKIT_OPENCODE_AGENTS_DIR/$1.md"; }
